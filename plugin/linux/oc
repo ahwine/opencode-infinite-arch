@@ -1,0 +1,1554 @@
+#!/usr/bin/env bash
+# oc — CLI control panel for the OpenCode infinite stack (Linux)
+# Components: warp-svc (systemd) · warp (Cloudflare WARP proxy :40000) · infinite (sidecar :18130)
+# Single-screen panel, one global button. Status stays fully visible.
+# Enter runs the button; q asks to confirm quit; Ctrl+C exits immediately.
+# After Enter the panel reads no keys (except sudo's own prompt) and auto-redraws.
+# Root actions call the system sudo directly; sudo prompts in the terminal as usual
+# and oc never reads, captures, or stores the password anywhere.
+set -uo pipefail
+
+SIDECAR_BIN="${OC_SIDECAR_BIN:-$HOME/.config/opencode/plugins/opencode-infinite/sidecar/target/release/infinite-sidecar}"
+CONTROL_BASE="${OC_CONTROL_BASE:-http://127.0.0.1:18130}"
+PROXY_PORT="${OC_PROXY_PORT:-40000}"
+WARP_SVC_UNIT="${OC_WARP_SVC_UNIT:-warp-svc}"
+
+COMPONENTS=(warp-svc warp infinite)
+
+if [[ -t 1 ]]; then
+  C_R=$'\e[0m'; C_B=$'\e[1m'; C_D=$'\e[2m'
+  C_G=$'\e[32m'; C_RD=$'\e[31m'; C_Y=$'\e[33m'; C_C=$'\e[36m'
+else
+  C_R=''; C_B=''; C_D=''; C_G=''; C_RD=''; C_Y=''; C_C=''
+fi
+
+err()        { printf '%s[FAIL]%s %s\n' "$C_RD" "$C_R" "$*" >&2; }
+ok_on()      { printf '%s[ OK ]%s %s ON\n' "$C_G" "$C_R" "$1"; }
+ok_off()     { printf '%s[ OK ]%s %s OFF\n' "$C_G" "$C_R" "$1"; }
+locked_on()  { printf '%s[LOCK]%s %s is already ON — ON button locked.\n' "$C_Y" "$C_R" "$1" >&2; }
+locked_off() { printf '%s[LOCK]%s %s is already OFF — OFF button locked.\n' "$C_Y" "$C_R" "$1" >&2; }
+
+known() {
+  local c
+  for c in "${COMPONENTS[@]}"; do [[ $c == "$1" ]] && return 0; done
+  return 1
+}
+
+# ---------- probes ----------
+svc_active() { systemctl is-active --quiet "$WARP_SVC_UNIT" 2>/dev/null; }
+
+warp_connected() {
+  command -v warp-cli >/dev/null 2>&1 || return 1
+  timeout 3 warp-cli status 2>/dev/null | grep -qw Connected
+}
+
+warp_port_listening() {
+  ss -ltnH 2>/dev/null | grep -qE "[:.]${PROXY_PORT}[[:space:]]"
+}
+
+sidecar_json() {
+  curl -fsS --max-time 2 "${CONTROL_BASE}/status" 2>/dev/null
+}
+
+json_flat() { # json_flat <json> <key> — flat status object only
+  local re="\"$2\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|true|false|null|-?[0-9]+)"
+  if [[ $1 =~ $re ]]; then
+    local v=${BASH_REMATCH[1]}
+    printf '%s' "${v//\"/}"
+  fi
+}
+
+yn() { case $1 in true) printf yes ;; false) printf no ;; *) printf '%s' "${1:-?}" ;; esac; }
+
+val_none() {
+  if [[ -z ${1:-} || $1 == null ]]; then printf none; else printf '%s' "$1"; fi
+}
+
+status_of() {
+  case $1 in
+    warp-svc) svc_active && echo on || echo off ;;
+    warp)     if warp_connected && warp_port_listening; then echo on; else echo off; fi ;;
+    infinite) if [[ -n $(sidecar_json) ]]; then echo on; else echo off; fi ;;
+    *) return 1 ;;
+  esac
+}
+
+infinite_detail_lines() {
+  local j mode enabled active ip proxy burned rotating warp warp_direct tor gate control ok
+  j=$(sidecar_json)
+  if [[ -z $j ]]; then printf 'no control API\n'; return; fi
+  ok=$(yn "$(json_flat "$j" ok)")
+  enabled=$(yn "$(json_flat "$j" enabled)")
+  mode=$(json_flat "$j" mode)
+  active=$(json_flat "$j" active)
+  ip=$(json_flat "$j" ip)
+  proxy=$(json_flat "$j" proxy)
+  burned=$(json_flat "$j" burned)
+  rotating=$(yn "$(json_flat "$j" rotating)")
+  warp=$(yn "$(json_flat "$j" warp)")
+  warp_direct=$(yn "$(json_flat "$j" warp_direct)")
+  tor=$(yn "$(json_flat "$j" tor)")
+  gate=$(json_flat "$j" gate)
+  control=$(json_flat "$j" control)
+  printf 'mode=%s · route=%s · enabled=%s · ok=%s · rotating=%s\n' "${mode:-?}" "$(val_none "$active")" "$enabled" "$ok" "$rotating"
+  printf 'ip=%s · burned=%s\n' "$(val_none "$ip")" "${burned:-?}"
+  printf 'engines warp-cli=%s · direct=%s · tor=%s\n' "$warp" "$warp_direct" "$tor"
+  printf 'proxy=%s · gate=%s · control=%s\n' "$(val_none "$proxy")" "$(val_none "$gate")" "$(val_none "$control")"
+}
+
+warp_detail_lines() {
+  if ! svc_active; then printf 'daemon down\n'; return; fi
+  local out net
+  out=$(timeout 3 warp-cli status 2>/dev/null) || { printf 'no response from warp-cli\n'; return; }
+  net=$(printf '%s\n' "$out" | sed -n 's/^Network:[[:space:]]*//p' | head -n1)
+  if grep -qw Connected <<< "$out"; then
+    printf 'Connected · network %s · proxy 127.0.0.1:%s\n' "${net:-unknown}" "$PROXY_PORT"
+  else
+    if [[ -n $net ]]; then printf 'Disconnected · network %s\n' "$net"; else printf 'Disconnected\n'; fi
+  fi
+}
+
+detail_lines() {
+  case $1 in
+    warp-svc) systemctl is-active "$WARP_SVC_UNIT" 2>/dev/null || true ;;
+    warp)     warp_detail_lines ;;
+    infinite) infinite_detail_lines ;;
+  esac
+}
+
+print_status() {
+  local name st line first name_pad
+  printf '%s%-10s  %-5s  %s%s\n' "$C_B" "COMPONENT" "STATE" "DETAIL" "$C_R"
+  for name in "${COMPONENTS[@]}"; do
+    st=$(status_of "$name")
+    printf -v name_pad '%-10s' "$name"
+    first=1
+    while IFS= read -r line; do
+      if [[ $first -eq 1 ]]; then
+        if [[ $st == on ]]; then
+          printf '%s%s%s  %s%-5s%s  %s%s%s\n' "$C_B" "$name_pad" "$C_R" "$C_G" "ON" "$C_R" "$C_D" "$line" "$C_R"
+        else
+          printf '%s%s%s  %s%-5s%s  %s%s%s\n' "$C_B" "$name_pad" "$C_R" "$C_RD" "OFF" "$C_R" "$C_D" "$line" "$C_R"
+        fi
+        first=0
+      else
+        printf '%19s%s%s%s\n' '' "$C_D" "$line" "$C_R"
+      fi
+    done < <(detail_lines "$name")
+  done
+}
+
+# ---------- doctor (read-only health check) ----------
+DOC_SEV=(); DOC_ID=(); DOC_EV=(); DOC_ACT=(); DOC_SIDECAR_JSON=''
+
+doc_add() {
+  DOC_SEV+=("$1"); DOC_ID+=("$2"); DOC_EV+=("$3"); DOC_ACT+=("${4:-}")
+}
+
+port_listening() {
+  ss -ltnH 2>/dev/null | grep -qE "[:.]${1}[[:space:]]"
+}
+
+doctor_collect() {
+  DOC_SEV=(); DOC_ID=(); DOC_EV=(); DOC_ACT=(); DOC_SIDECAR_JSON=''
+
+  local svc_state warp_out warp_rc reg_out reg_rc net j
+  local mode active ip enabled ok burned rotating warp warp_direct tor
+  local trace_out trace_rc trace_warp trace_ip trace_colo trace_err
+  local proxy_port_up=0 trace_ok=0 burn_warn
+  local ctl_up gate_up n_pids first
+  local log_file log_window cutoff recent last_line last_err last_ts last_msg err_count log_pat
+  local -a sidecar_pids oc_pids
+
+  if svc_active; then
+    doc_add ok warp-svc "active (${WARP_SVC_UNIT})" ""
+  else
+    doc_add crit warp-svc "inactive" "start warp-svc: sudo systemctl start ${WARP_SVC_UNIT} (or oc on warp-svc)"
+  fi
+
+  if ! command -v warp-cli >/dev/null 2>&1; then
+    doc_add crit warp-reg "warp-cli not found in PATH" "install Cloudflare WARP client (warp-cli)"
+    doc_add crit warp-status "warp-cli not found in PATH" "install Cloudflare WARP client (warp-cli)"
+  else
+    reg_out=$(timeout 4 warp-cli registration show 2>&1); reg_rc=$?
+    if [[ $reg_rc -eq 0 && $reg_out == *"Device ID:"* ]]; then
+      doc_add ok warp-reg "registered (Device ID $(sed -n 's/^Device ID:[[:space:]]*//p' <<<"$reg_out" | head -n1))" ""
+    else
+      first=$(printf '%s\n' "$reg_out" | grep -m1 -v '^[[:space:]]*$' | cut -c1-120)
+      if grep -qiE 'Registration Missing|Does not exist in API|Manual deletion' <<<"$reg_out"; then
+        doc_add crit warp-reg "missing: ${first:-no device}" "re-register: warp-cli registration delete; warp-cli registration new (if 429 wait 15m); then MASQUE + mode proxy + port ${PROXY_PORT} + connect"
+      else
+        doc_add crit warp-reg "rc=${reg_rc}${first:+ · $first}" "re-register: warp-cli registration new (wait 15m on 429), then MASQUE + proxy port ${PROXY_PORT} + connect"
+      fi
+    fi
+
+    warp_out=$(timeout 4 warp-cli status 2>&1); warp_rc=$?
+    if [[ $warp_rc -eq 0 ]] && grep -qw Connected <<<"$warp_out"; then
+      net=$(sed -n 's/^Network:[[:space:]]*//p' <<<"$warp_out" | head -n1)
+      doc_add ok warp-status "Connected${net:+ · network=$net}" ""
+    else
+      first=$(printf '%s\n' "$warp_out" | grep -m1 -v '^[[:space:]]*$' | cut -c1-120)
+      if grep -qiE 'Registration Missing|Does not exist in API|Manual deletion' <<<"$warp_out"; then
+        doc_add crit warp-status "Unable: ${first:-Registration Missing}" "device invalidated: re-register (warp-cli registration new; wait 15m on 429), then MASQUE + proxy port ${PROXY_PORT} + connect"
+      else
+        doc_add crit warp-status "${first:-no response} (rc=${warp_rc})" "connect WARP: warp-cli connect (after warp-svc is active); if Unable, re-register device"
+      fi
+    fi
+  fi
+
+  if [[ ${PROXY_PORT} =~ ^[0-9]+$ ]] && port_listening "$PROXY_PORT"; then
+    proxy_port_up=1
+    doc_add ok proxy-port "127.0.0.1:${PROXY_PORT} listening" ""
+  else
+    doc_add crit proxy-port "127.0.0.1:${PROXY_PORT} not listening" "restore WARP proxy: warp-cli mode proxy; warp-cli proxy port ${PROXY_PORT}; warp-cli connect"
+  fi
+
+  trace_out=$(timeout 8 curl --proxy "http://127.0.0.1:${PROXY_PORT}" --max-time 6 -sS https://www.cloudflare.com/cdn-cgi/trace 2>&1)
+  trace_rc=$?
+  trace_warp=$(sed -n 's/^warp=//p' <<<"$trace_out" | head -n1)
+  trace_ip=$(sed -n 's/^ip=//p' <<<"$trace_out" | head -n1)
+  trace_colo=$(sed -n 's/^colo=//p' <<<"$trace_out" | head -n1)
+  if [[ $trace_rc -eq 0 && $trace_warp == on ]]; then
+    trace_ok=1
+    doc_add ok warp-answer "127.0.0.1:${PROXY_PORT} answers · warp=on · ip=${trace_ip:-?}${trace_colo:+ · colo=$trace_colo}" ""
+  else
+    trace_err=$(printf '%s\n' "$trace_out" | grep -m1 -v '^[[:space:]]*$' | cut -c1-120)
+    if (( proxy_port_up )); then
+      doc_add crit warp-answer "WARP does not answer on 127.0.0.1:${PROXY_PORT} (port listens; rc=${trace_rc}${trace_err:+ · $trace_err})" "reconnect WARP: warp-cli disconnect && warp-cli connect; verify warp=on; if /status stays stale, restart sidecar clean after warp=on"
+    else
+      doc_add crit warp-answer "WARP does not answer on 127.0.0.1:${PROXY_PORT} (port closed)" "restore proxy: warp-cli mode proxy; warp-cli proxy port ${PROXY_PORT}; warp-cli connect; verify warp=on"
+    fi
+  fi
+
+  j=$(sidecar_json)
+  if [[ -n $j && $j == \{* ]]; then
+    DOC_SIDECAR_JSON=$j
+    mode=$(json_flat "$j" mode)
+    active=$(json_flat "$j" active)
+    ip=$(json_flat "$j" ip)
+    enabled=$(json_flat "$j" enabled)
+    ok=$(json_flat "$j" ok)
+    burned=$(json_flat "$j" burned)
+    rotating=$(json_flat "$j" rotating)
+    warp=$(json_flat "$j" warp)
+    warp_direct=$(json_flat "$j" warp_direct)
+    tor=$(json_flat "$j" tor)
+    if [[ $ok == true ]]; then
+      doc_add ok sidecar-api "ok=true · enabled=$(yn "$enabled") · mode=${mode:-?} · active=$(val_none "$active") · burned=${burned:-?}" ""
+    else
+      doc_add crit sidecar-api "ok=$(val_none "$ok") · enabled=$(yn "$enabled") · mode=${mode:-?} · active=$(val_none "$active")" "inspect sidecar; keep WARP connected; restart sidecar only after confirming port owners"
+    fi
+  else
+    mode=''; active=''; ip=''; enabled=''; ok=''; burned=''; rotating=''; warp=''; warp_direct=''; tor=''
+    doc_add crit sidecar-api "no JSON from ${CONTROL_BASE}/status" "start sidecar: oc on infinite (confirm 18130 is free first)"
+  fi
+
+  mapfile -t sidecar_pids < <(pgrep -f '(^|/)infinite-sidecar([[:space:]]|$)' 2>/dev/null | sort -un)
+  n_pids=${#sidecar_pids[@]}
+  if [[ $n_pids -eq 1 ]]; then
+    doc_add ok sidecar-proc "1 process (pid ${sidecar_pids[0]})" ""
+  elif [[ $n_pids -eq 0 ]]; then
+    doc_add crit sidecar-proc "no infinite-sidecar process" "start sidecar: oc on infinite (check port 18130 first)"
+  else
+    doc_add crit sidecar-proc "${n_pids} processes: ${sidecar_pids[*]}" "duplicate sidecar: identify owner via ss -ltnp :18130 :18131; stop extra PID(s); never spawn while 18130 is bound"
+  fi
+
+  if port_listening 18130; then ctl_up=up; else ctl_up=down; fi
+  if port_listening 18131; then gate_up=up; else gate_up=down; fi
+  if [[ $ctl_up == up && $gate_up == up ]]; then
+    doc_add ok sidecar-ports "control 18130=up · gate 18131=up" ""
+  else
+    doc_add crit sidecar-ports "control 18130=${ctl_up} · gate 18131=${gate_up}" "do not spawn a second sidecar; check ss -ltnp :18130 :18131 and sidecar process"
+  fi
+
+  if [[ -n $j ]]; then
+    if [[ $mode == WARP && $active == WARP && $warp == true ]]; then
+      if (( trace_ok )); then
+        doc_add ok lane "mode=WARP · active=WARP · warp_cli=true · live trace ok" ""
+      else
+        doc_add warn lane "mode=WARP · active=WARP (reported) · live trace failed" "state may be stale; restore warp=on first, then restart sidecar clean"
+      fi
+    elif [[ $mode == AUTO && $active == PROXY ]]; then
+      doc_add crit lane "mode=AUTO · active=PROXY (public proxy lane: 502 risk)" "force WARP when proxy is healthy: curl -sS -X POST ${CONTROL_BASE}/mode?mode=WARP"
+    else
+      doc_add warn lane "mode=${mode:-?} · active=$(val_none "$active") · warp_cli=$(yn "$warp") · warp_direct=$(yn "$warp_direct") · tor=$(yn "$tor")" "preferred lane is WARP; inspect before changing mode"
+    fi
+
+    if [[ $rotating == true ]]; then
+      if (( trace_ok == 0 )); then
+        doc_add crit rotation "rotating=true · WARP does not answer on 127.0.0.1:${PROXY_PORT} · active=$(val_none "$active") · ip=$(val_none "$ip")" "rotation stuck: do not POST /rotate; reconnect WARP (warp-cli disconnect && warp-cli connect); if still stuck after warp=on, restart sidecar clean"
+      elif [[ -z $active || $active == null || -z $ip || $ip == null ]]; then
+        doc_add warn rotation "rotating=true · active=$(val_none "$active") · ip=$(val_none "$ip")" "do not POST /rotate; press Esc 2x in TUI; wait; if >90s and WARP healthy, restart sidecar"
+      else
+        doc_add warn rotation "rotating=true · active=$active · ip=$ip" "wait for rotating=false before any rotate"
+      fi
+    else
+      doc_add ok rotation "rotating=false" ""
+    fi
+
+    if [[ $enabled == true ]]; then
+      doc_add ok infinite-enabled "enabled=true" ""
+    else
+      doc_add info infinite-enabled "enabled=$(val_none "$enabled")" "automatic recovery off; enable with POST ${CONTROL_BASE}/enable if intended"
+    fi
+  fi
+
+  if [[ -n $j ]]; then
+    if [[ $active == WARP && -n $ip && $ip != null ]] && (( trace_ok == 0 )); then
+      doc_add crit stale-state "sidecar reports active=WARP ip=$ip but live trace failed (WARP does not answer)" "do not trust /status; restore warp=on, then restart sidecar clean"
+    elif (( trace_ok )) && [[ -n $trace_ip && -n $ip && $ip != null ]]; then
+      if [[ $trace_ip == "$ip" ]]; then
+        doc_add ok stale-state "status active=$(val_none "$active") ip=$ip matches live trace" ""
+      else
+        doc_add warn stale-state "status ip=$ip differs from live trace ip=$trace_ip" "state lag; wait for settle or restart sidecar after warp=on"
+      fi
+    elif (( trace_ok )); then
+      doc_add info stale-state "live trace warp=on (status active=$(val_none "$active") ip=$(val_none "$ip"))" ""
+    else
+      doc_add info stale-state "comparison unavailable (no live trace)" ""
+    fi
+  else
+    doc_add info stale-state "sidecar status unavailable; cannot compare with live trace" ""
+  fi
+
+  burn_warn="${OC_DOCTOR_BURNED_WARN:-40}"
+  [[ $burn_warn =~ ^[0-9]+$ ]] || burn_warn=40
+  if [[ $burned =~ ^[0-9]+$ ]]; then
+    if (( burned >= burn_warn )); then
+      doc_add warn burned-count "burned=${burned} (warn threshold ${burn_warn})" "high burn: stop manual rotations (max 2-3); wait UTC reset 00:00 or switch free model; keep context <60K"
+    else
+      doc_add ok burned-count "burned=${burned} (< ${burn_warn})" ""
+    fi
+  else
+    doc_add info burned-count "burned=$(val_none "$burned")" ""
+  fi
+
+  mapfile -t oc_pids < <(pgrep -f 'opencode serve --service' 2>/dev/null | sort -un)
+  if [[ ${#oc_pids[@]} -gt 0 ]]; then
+    doc_add info opencode-client "opencode serve --service pid(s): ${oc_pids[*]}" ""
+  else
+    doc_add info opencode-client "no 'opencode serve --service' process" ""
+  fi
+
+  log_file="$HOME/.local/share/opencode/log/opencode.log"
+  log_window="${OC_DOCTOR_LOG_WINDOW_MIN:-15}"
+  log_pat='ERR_PROXY_TUNNEL|Free usage limit reached|Retrying in|rotation already running|Registration Missing|WARP does not answer on 127\.0\.0\.1'
+  if [[ -r $log_file ]]; then
+    cutoff=$(date -u -d "${log_window} minutes ago" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
+    if [[ -n $cutoff ]]; then
+      recent=$(tail -n 2000 "$log_file" 2>/dev/null | awk -v cutoff="$cutoff" '
+        { p = index($0, "timestamp="); if (p > 0) { ts = substr($0, p + 10, 19); if (ts >= cutoff) print } }
+      ' | grep -aE "$log_pat" | tail -n 20)
+    else
+      recent=$(tail -n 200 "$log_file" 2>/dev/null | grep -aE "$log_pat" | tail -n 20)
+    fi
+    if [[ -n $recent ]]; then
+      err_count=$(printf '%s\n' "$recent" | wc -l | tr -d ' ')
+      last_line=$(printf '%s\n' "$recent" | tail -n1)
+      last_err=$(grep -aoE "$log_pat" <<<"$last_line" | head -n1)
+      last_ts=$(sed -n 's/.*timestamp=\([^ ]*\).*/\1/p' <<<"$last_line" | head -n1)
+      last_msg=$(sed -n 's/.*message="\([^"]*\)".*/\1/p' <<<"$last_line" | cut -c1-60)
+      doc_add warn opencode-log "${err_count} event(s) in last ${log_window}m · last: ${last_ts:-?} ${last_err:-error}${last_msg:+ ($last_msg)}" "if active: Esc 2x in TUI to stop retry loop; verify warp=on; check lane/limit; summarize context before continuing"
+    else
+      doc_add ok opencode-log "no 502/limit/rotation/registration/warp-answer error in last ${log_window}m" ""
+    fi
+  else
+    doc_add info opencode-log "log not readable: $log_file" ""
+  fi
+}
+
+doctor_exit_code() {
+  local sev rc=0
+  for sev in "${DOC_SEV[@]}"; do
+    [[ $sev == warn ]] && rc=1
+    if [[ $sev == crit ]]; then return 2; fi
+  done
+  return $rc
+}
+
+doctor_text() {
+  doctor_collect
+  local rc i sev id ev act col lbl rec_col='' n_ok=0 n_info=0 n_warn=0 n_crit=0
+  doctor_exit_code; rc=$?
+  printf '%sOC DOCTOR%s (read-only) · %s\n' "$C_B" "$C_R" "$(date '+%Y-%m-%d %H:%M:%S')"
+  printf '%s%-4s %-18s %s%s\n' "$C_D" "SEV" "ID" "EVIDENCE / ACTION" "$C_R"
+  for i in "${!DOC_SEV[@]}"; do
+    sev=${DOC_SEV[$i]}; id=${DOC_ID[$i]}; ev=${DOC_EV[$i]}; act=${DOC_ACT[$i]}
+    case $sev in
+      ok)   col=$C_G;  lbl=OK;   n_ok=$((n_ok + 1)) ;;
+      info) col=$C_C;  lbl=INFO; n_info=$((n_info + 1)) ;;
+      warn) col=$C_Y;  lbl=WARN; n_warn=$((n_warn + 1)) ;;
+      crit) col=$C_RD; lbl=CRIT; n_crit=$((n_crit + 1)) ;;
+      *)    col=$C_R;  lbl=$sev ;;
+    esac
+    printf '%s%-4s%s %-18s %s' "$col" "$lbl" "$C_R" "$id" "$ev"
+    [[ -n $act ]] && printf '  %s→ %s%s' "$C_D" "$act" "$C_R"
+    printf '\n'
+  done
+  doc_recommend
+  case $DOC_REC_SEV in
+    crit) rec_col=$C_RD ;;
+    warn) rec_col=$C_Y ;;
+    info) rec_col=$C_C ;;
+    *)    rec_col=$C_G ;;
+  esac
+  if [[ -n $DOC_REC_MENU ]]; then
+    printf '\n%s%srecommend%s  pick menu option: %s%s%s  — %s\n' "$C_B" "$rec_col" "$C_R" "$C_B" "$DOC_REC_LABEL" "$C_R" "$DOC_REC_REASON"
+  elif [[ $DOC_REC_SEV == ok ]]; then
+    printf '\n%s%srecommend%s  %s\n' "$C_B" "$rec_col" "$C_R" "$DOC_REC_REASON"
+  else
+    printf '\n%s%srecommend%s  no menu action — %s\n' "$C_B" "$rec_col" "$C_R" "$DOC_REC_REASON"
+  fi
+  printf '\nsummary: %d ok · %d info · %d warn · %d crit · exit %d\n' "$n_ok" "$n_info" "$n_warn" "$n_crit" "$rc"
+  return $rc
+}
+
+doctor_json() {
+  command -v jq >/dev/null 2>&1 || { err "jq is required for --json"; return 3; }
+  doctor_collect
+  local rc i rows='' status_arg='null'
+  doc_recommend
+  doctor_exit_code; rc=$?
+  for i in "${!DOC_SEV[@]}"; do
+    rows+="${DOC_SEV[$i]}"$'\x1f'"${DOC_ID[$i]}"$'\x1f'"${DOC_EV[$i]}"$'\x1f'"${DOC_ACT[$i]}"$'\n'
+  done
+  if [[ -n $DOC_SIDECAR_JSON ]] && jq -e . >/dev/null 2>&1 <<<"$DOC_SIDECAR_JSON"; then
+    status_arg=$DOC_SIDECAR_JSON
+  fi
+  jq -n \
+    --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson exit_code "$rc" \
+    --argjson sidecar_status "$status_arg" \
+    --arg rows "$rows" \
+    --arg rec_sev "$DOC_REC_SEV" \
+    --arg rec_menu "$DOC_REC_MENU" \
+    --arg rec_label "$DOC_REC_LABEL" \
+    --arg rec_reason "$DOC_REC_REASON" '
+      ($rows | split("\n") | map(select(length > 0) | split("\u001f")
+        | {id: .[1], severity: .[0], evidence: .[2], action: .[3]})) as $checks
+      | {
+          timestamp: $timestamp,
+          exit_code: $exit_code,
+          summary: {
+            ok: ([$checks[] | select(.severity == "ok")] | length),
+            info: ([$checks[] | select(.severity == "info")] | length),
+            warn: ([$checks[] | select(.severity == "warn")] | length),
+            crit: ([$checks[] | select(.severity == "crit")] | length)
+          },
+          recommendation: {
+            severity: $rec_sev,
+            menu_index: (if ($rec_menu | length) > 0 then ($rec_menu | tonumber) else null end),
+            menu_option: (if ($rec_label | length) > 0 then $rec_label else null end),
+            reason: $rec_reason
+          },
+          checks: $checks,
+          sidecar_status: $sidecar_status
+        }' || return 3
+  return $rc
+}
+
+cmd_doctor() {
+  if [[ $# -gt 1 ]]; then
+    err "doctor: unexpected argument: $2"
+    printf 'usage: oc doctor [--json]\n' >&2
+    return 3
+  fi
+  case "${1:-}" in
+    "") doctor_text; return $? ;;
+    --json) doctor_json; return $? ;;
+    -h|--help) usage; return 0 ;;
+    *) err "unknown doctor option: ${1:-}"; printf 'usage: oc doctor [--json]\n' >&2; return 3 ;;
+  esac
+}
+
+# ---------- per-component on ----------
+on_warp_svc() {
+  printf '> warp-svc: starting %s (sudo)...\n' "$WARP_SVC_UNIT"
+  sudo systemctl start "$WARP_SVC_UNIT" || { err "failed to start $WARP_SVC_UNIT"; return 1; }
+  local i
+  for i in $(seq 1 20); do
+    svc_active && { ok_on warp-svc; return 0; }
+    sleep 0.5
+  done
+  err "$WARP_SVC_UNIT is not active after start"
+  return 1
+}
+
+on_warp() {
+  command -v warp-cli >/dev/null 2>&1 || { err "warp-cli not found in PATH"; return 1; }
+
+  if ! svc_active; then
+    printf '> warp: %s is not active, starting via sudo...\n' "$WARP_SVC_UNIT"
+    sudo systemctl start "$WARP_SVC_UNIT" || { err "failed to start $WARP_SVC_UNIT"; return 1; }
+  fi
+
+  local i
+  for i in $(seq 1 10); do
+    warp-cli status >/dev/null 2>&1 && break
+    sleep 1
+    if [[ $i -eq 10 ]]; then err "warp-svc did not respond after 10 seconds"; return 1; fi
+  done
+
+  if ! warp-cli registration show >/dev/null 2>&1; then
+    printf '> warp: registering device...\n'
+    warp-cli registration new || { err "WARP registration failed"; return 1; }
+  fi
+
+  warp-cli disconnect >/dev/null 2>&1 || true
+  warp-cli tunnel protocol set MASQUE >/dev/null || { err "failed to set MASQUE protocol"; return 1; }
+  warp-cli mode proxy >/dev/null || { err "failed to set proxy mode"; return 1; }
+  warp-cli proxy port "$PROXY_PORT" >/dev/null || { err "failed to set proxy port $PROXY_PORT"; return 1; }
+
+  printf '> warp: connecting (MASQUE, proxy :%s)...\n' "$PROXY_PORT"
+  warp-cli connect >/dev/null || { err "warp-cli connect failed"; return 1; }
+
+  for i in $(seq 1 25); do
+    if warp_connected && warp_port_listening; then ok_on warp; return 0; fi
+    sleep 1
+  done
+  err "WARP not ready within 25 seconds (status / port $PROXY_PORT)"
+  return 1
+}
+
+on_infinite() {
+  [[ -x $SIDECAR_BIN ]] || { err "sidecar binary missing or not executable: $SIDECAR_BIN"; return 1; }
+  printf '> infinite: spawning sidecar...\n'
+  nohup "$SIDECAR_BIN" >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+
+  local i
+  for i in $(seq 1 30); do
+    [[ -n $(sidecar_json) ]] && break
+    sleep 0.5
+    if [[ $i -eq 30 ]]; then err "control API did not respond after 15 seconds"; return 1; fi
+  done
+
+  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=AUTO" >/dev/null 2>&1 || true
+  ok_on infinite
+}
+
+# ---------- per-component off ----------
+off_warp_svc() {
+  if warp_connected; then warp-cli disconnect >/dev/null 2>&1 || true; fi
+  printf '> warp-svc: stopping %s (sudo)...\n' "$WARP_SVC_UNIT"
+  sudo systemctl stop "$WARP_SVC_UNIT" || { err "failed to stop $WARP_SVC_UNIT"; return 1; }
+  local i
+  for i in $(seq 1 20); do
+    ! svc_active && { ok_off warp-svc; return 0; }
+    sleep 0.5
+  done
+  err "$WARP_SVC_UNIT is still active after stop"
+  return 1
+}
+
+off_warp() {
+  command -v warp-cli >/dev/null 2>&1 || { err "warp-cli not found in PATH"; return 1; }
+  printf '> warp: disconnecting...\n'
+  warp-cli disconnect >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 15); do
+    if ! warp_connected && ! warp_port_listening; then ok_off warp; return 0; fi
+    sleep 0.5
+  done
+  err "WARP is still Connected / port $PROXY_PORT is still listening"
+  return 1
+}
+
+off_infinite() {
+  printf '> infinite: POST /stop...\n'
+  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/stop" >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 20); do
+    [[ -z $(sidecar_json) ]] && { ok_off infinite; return 0; }
+    sleep 0.5
+  done
+  pkill -TERM -f -- "^${SIDECAR_BIN}$" 2>/dev/null || true
+  sleep 0.5
+  [[ -z $(sidecar_json) ]] && { ok_off infinite; return 0; }
+  err "sidecar is still alive after /stop"
+  return 1
+}
+
+# ---------- single-button stack control (all-in-one) ----------
+STACK_MSG=''
+stack_up() {
+  local name s rc=0
+  STACK_MSG=''
+  for name in "${COMPONENTS[@]}"; do
+    if [[ $(status_of "$name") == on ]]; then
+      printf '%s[skip]%s %s is already ON\n' "$C_D" "$C_R" "$name"
+      continue
+    fi
+    case $name in
+      warp-svc) on_warp_svc ;;
+      warp)     on_warp ;;
+      infinite) on_infinite ;;
+    esac
+    s=$?
+    [[ $s -eq 0 ]] || rc=1
+  done
+  if [[ $rc -eq 0 ]]; then
+    STACK_MSG="all components ON"
+    printf '%s[ OK ]%s all components ON\n' "$C_G" "$C_R"
+  else
+    STACK_MSG="some components failed to start"
+    err "some components failed to start"
+  fi
+  return $rc
+}
+
+stack_down() {
+  local i name s rc=0
+  local order=()
+  STACK_MSG=''
+  for ((i=${#COMPONENTS[@]}-1; i>=0; i--)); do order+=("${COMPONENTS[$i]}"); done
+  for name in "${order[@]}"; do
+    if [[ $(status_of "$name") == off ]]; then
+      printf '%s[skip]%s %s is already OFF\n' "$C_D" "$C_R" "$name"
+      continue
+    fi
+    case $name in
+      warp-svc) off_warp_svc ;;
+      warp)     off_warp ;;
+      infinite) off_infinite ;;
+    esac
+    s=$?
+    [[ $s -eq 0 ]] || rc=1
+  done
+  if [[ $rc -eq 0 ]]; then
+    STACK_MSG="all components OFF"
+    printf '%s[ OK ]%s all components OFF\n' "$C_G" "$C_R"
+  else
+    STACK_MSG="some components failed to stop"
+    err "some components failed to stop"
+  fi
+  return $rc
+}
+
+# ---------- troubleshooting repair actions (guarded) ----------
+trace_warp_on() {
+  local out
+  out=$(timeout 8 curl --proxy "http://127.0.0.1:${PROXY_PORT}" --max-time 6 -sS https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null) || return 1
+  grep -qx 'warp=on' <<<"$out"
+}
+
+wait_warp_ready() {
+  local n=${1:-25} i
+  for ((i=1; i<=n; i++)); do
+    warp_connected && warp_port_listening && return 0
+    sleep 1
+  done
+  return 1
+}
+
+repair_lane() {
+  local j mode
+  j=$(sidecar_json)
+  [[ -n $j ]] || { err "sidecar control API is down — repair sidecar first"; return 1; }
+  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=WARP" >/dev/null || { err "POST /mode?mode=WARP failed"; return 1; }
+  mode=$(json_flat "$(sidecar_json)" mode)
+  [[ $mode == WARP ]] && { printf '[ OK ] lane forced to WARP\n'; return 0; }
+  err "lane is still ${mode:-?}"
+  return 1
+}
+
+repair_warp_conn() {
+  command -v warp-cli >/dev/null 2>&1 || { err "warp-cli not found in PATH"; return 1; }
+  if ! svc_active; then
+    printf '> warp: starting %s (sudo)...\n' "$WARP_SVC_UNIT"
+    sudo systemctl start "$WARP_SVC_UNIT" || { err "failed to start $WARP_SVC_UNIT"; return 1; }
+  fi
+  printf '> warp: disconnect → MASQUE → proxy :%s → connect\n' "$PROXY_PORT"
+  warp-cli disconnect >/dev/null 2>&1 || true
+  warp-cli tunnel protocol set MASQUE >/dev/null || { err "failed to set MASQUE"; return 1; }
+  warp-cli mode proxy >/dev/null || { err "failed to set proxy mode"; return 1; }
+  warp-cli proxy port "$PROXY_PORT" >/dev/null || { err "failed to set proxy port $PROXY_PORT"; return 1; }
+  warp-cli connect >/dev/null || { err "warp-cli connect failed"; return 1; }
+  wait_warp_ready 25 || { err "WARP not ready within 25s (status/port)"; return 1; }
+  if trace_warp_on; then
+    printf '[ OK ] WARP answers on 127.0.0.1:%s (warp=on)\n' "$PROXY_PORT"
+    return 0
+  fi
+  err "port listens but trace did not report warp=on"
+  return 1
+}
+
+repair_warp_reg() {
+  command -v warp-cli >/dev/null 2>&1 || { err "warp-cli not found in PATH"; return 1; }
+  if ! svc_active; then
+    sudo systemctl start "$WARP_SVC_UNIT" || { err "failed to start $WARP_SVC_UNIT"; return 1; }
+  fi
+  printf '> warp: re-register device (413/429 → wait 15m)\n'
+  warp-cli registration delete >/dev/null 2>&1 || true
+  if ! warp-cli registration new; then
+    err "registration new failed — if 429/rate-limited, wait 15 minutes and retry"
+    return 1
+  fi
+  repair_warp_conn
+}
+
+repair_sidecar() {
+  local i pids
+  mapfile -t pids < <(pgrep -f '(^|/)infinite-sidecar([[:space:]]|$)' 2>/dev/null | sort -un)
+  if ((${#pids[@]} > 0)); then
+    printf '> sidecar: stopping pid(s) %s\n' "${pids[*]}"
+    kill -9 "${pids[@]}" 2>/dev/null || true
+  fi
+  if command -v fuser >/dev/null 2>&1; then
+    fuser -k 18130/tcp 18131/tcp >/dev/null 2>&1 || true
+  fi
+  sleep 1
+  if port_listening 18130 || port_listening 18131; then
+    err "ports 18130/18131 still bound — check ss -ltnp"
+    return 1
+  fi
+  [[ -x $SIDECAR_BIN ]] || { err "sidecar binary missing: $SIDECAR_BIN"; return 1; }
+  nohup "$SIDECAR_BIN" >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+  for ((i=1; i<=30; i++)); do [[ -n $(sidecar_json) ]] && break; sleep 0.5; done
+  [[ -n $(sidecar_json) ]] || { err "sidecar control API did not respond"; return 1; }
+  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=WARP" >/dev/null || true
+  printf '[ OK ] sidecar respawned · mode=WARP\n'
+  return 0
+}
+
+repair_rotate() {
+  local j rotating burned mode active i
+  j=$(sidecar_json)
+  [[ -n $j ]] || { err "sidecar control API is down — repair sidecar first"; return 1; }
+  rotating=$(json_flat "$j" rotating)
+  burned=$(json_flat "$j" burned)
+  mode=$(json_flat "$j" mode)
+  active=$(json_flat "$j" active)
+  [[ $rotating == false ]] || { err "rotating=true — wait for it to finish, do not rotate"; return 1; }
+  [[ $mode == WARP && $active == WARP ]] || { err "lane is ${mode:-?}/${active:-?} — Force lane WARP first"; return 1; }
+  trace_warp_on || { err "WARP does not answer on 127.0.0.1:${PROXY_PORT} — Repair WARP conn first"; return 1; }
+  if [[ $burned =~ ^[0-9]+$ ]] && (( burned >= 40 )); then
+    printf '[WARN] burned=%s (>=40) — stop after 2-3 manual rotates\n' "$burned"
+  fi
+  curl -fsS --max-time 30 -X POST "${CONTROL_BASE}/rotate" || { err "POST /rotate failed"; return 1; }
+  printf '> rotate requested — waiting for rotating=false\n'
+  for ((i=1; i<=40; i++)); do
+    [[ $(json_flat "$(sidecar_json)" rotating) == false ]] && break
+    sleep 1
+  done
+  j=$(sidecar_json)
+  if [[ $(json_flat "$j" rotating) == false ]]; then
+    printf '[ OK ] rotated · ip=%s · burned=%s\n' "$(val_none "$(json_flat "$j" ip)")" "$(val_none "$(json_flat "$j" burned)")"
+    return 0
+  fi
+  err "rotation did not settle in 40s — do not POST /rotate again"
+  return 1
+}
+
+repair_session() {
+  local pids
+  mapfile -t pids < <(pgrep -f 'opencode serve --service' 2>/dev/null | sort -un)
+  if ((${#pids[@]} == 0)); then printf '[ OK ] no opencode serve --service process\n'; return 0; fi
+  printf '> stopping opencode serve --service pid(s): %s\n' "${pids[*]}"
+  kill -TERM "${pids[@]}" 2>/dev/null || true
+  sleep 1
+  mapfile -t pids < <(pgrep -f 'opencode serve --service' 2>/dev/null | sort -un)
+  if ((${#pids[@]} > 0)); then kill -9 "${pids[@]}" 2>/dev/null || true; sleep 0.5; fi
+  mapfile -t pids < <(pgrep -f 'opencode serve --service' 2>/dev/null | sort -un)
+  ((${#pids[@]} == 0)) && { printf '[ OK ] session service stopped\n'; return 0; }
+  err "still running: ${pids[*]}"
+  return 1
+}
+
+# ---------- dispatch helpers ----------
+do_on() {
+  local name=$1 st
+  known "$name" || { err "unknown component: $name (choose: ${COMPONENTS[*]})"; return 1; }
+  st=$(status_of "$name")
+  if [[ $st == on ]]; then locked_on "$name"; return 2; fi
+  case $name in
+    warp-svc) on_warp_svc ;;
+    warp)     on_warp ;;
+    infinite) on_infinite ;;
+  esac
+}
+
+do_off() {
+  local name=$1 st
+  known "$name" || { err "unknown component: $name (choose: ${COMPONENTS[*]})"; return 1; }
+  st=$(status_of "$name")
+  if [[ $st == off ]]; then locked_off "$name"; return 2; fi
+  case $name in
+    warp-svc) off_warp_svc ;;
+    warp)     off_warp ;;
+    infinite) off_infinite ;;
+  esac
+}
+
+do_all() {
+  if [[ $1 == on ]]; then stack_up; else stack_down; fi
+}
+
+# ---------- plain fallback (non-tty) ----------
+menu_plain() {
+  local choice ans name st det all_on
+  while :; do
+    printf '\n%s OC control panel%s\n' "$C_B" "$C_R"
+    printf '%s────────────────────────────────────────────────────────────%s\n' "$C_D" "$C_R"
+    all_on=1
+    for name in "${COMPONENTS[@]}"; do
+      st=$(status_of "$name")
+      [[ $st == on ]] || all_on=0
+      if [[ $st == on ]]; then
+        printf ' %s%-10s%s ON\n' "$C_G" "$name" "$C_R"
+      else
+        printf ' %s%-10s%s OFF\n' "$C_RD" "$name" "$C_R"
+      fi
+      while IFS= read -r det; do
+        printf '      %s%s%s\n' "$C_D" "$det" "$C_R"
+      done < <(detail_lines "$name")
+    done
+    if [[ $all_on -eq 1 ]]; then
+      printf '  1) OFF all (stop the whole stack)\n'
+    else
+      printf '  1) ON all (start the whole stack)\n'
+    fi
+    printf '  2) doctor (read-only health check)\n'
+    printf '  3) force lane WARP\n'
+    printf '  4) repair WARP conn\n'
+    printf '  5) repair WARP reg\n'
+    printf '  6) repair sidecar\n'
+    printf '  7) rotate IP (guarded)\n'
+    printf '  8) repair session\n'
+    printf '  0) quit\n'
+    read -rp 'choice: ' choice || { printf '\n'; return 0; }
+    case $choice in
+      0|'') return 0 ;;
+      1) if [[ $all_on -eq 1 ]]; then stack_down; else stack_up; fi ;;
+      2) doctor_text ;;
+      3) repair_lane ;;
+      4) read -rp 'reconnect WARP? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_warp_conn ;;
+      5) read -rp 're-register WARP device? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_warp_reg ;;
+      6) read -rp 'restart sidecar? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_sidecar ;;
+      7) read -rp 'rotate IP now? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_rotate ;;
+      8) read -rp 'stop opencode serve --service? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_session ;;
+      *) printf 'invalid choice\n' ;;
+    esac
+  done
+}
+
+# ---------- single-screen TUI (Enter runs, q quits with confirm) ----------
+BANNER_ART='█████ ████  █████ █   █ █████ █████ ████  █████
+█   █ █   █ █     ██  █ █     █   █ █   █ █
+█   █ ████  ████  █ █ █ █     █   █ █   █ ████
+█   █ █     █     █  ██ █     █   █ █   █ █
+█████ █     █████ █   █ █████ █████ ████  █████
+
+█████ █   █ █████ █████ █   █ █████ █████ █████
+  █   ██  █ █       █   ██  █   █     █   █
+  █   █ █ █ ████    █   █ █ █   █     █   ████
+  █   █  ██ █       █   █  ██   █     █   █
+█████ █   █ █     █████ █   █ █████   █   █████'
+
+BANNER_COLORED=''
+build_banner() {
+  local out='' line
+  while IFS= read -r line; do
+    if [[ -z $line ]]; then
+      out+=$'\e[K\n'
+    else
+      out+="${C_C}${C_B}${line}${C_R}"$'\e[K\n'
+    fi
+  done <<< "$BANNER_ART"
+  BANNER_COLORED=$out
+}
+
+KEY=''
+read_key() {
+  local k k2 k3
+  KEY=''
+  if ! IFS= read -rsn1 k; then KEY=EOF; return; fi
+  case $k in
+    $'\e')
+      if IFS= read -rsn1 -t 0.08 k2; then
+        if [[ $k2 == '[' || $k2 == 'O' ]]; then
+          if IFS= read -rsn1 -t 0.08 k3; then
+            case $k3 in
+              A) KEY=UP ;;
+              B) KEY=DOWN ;;
+              C) KEY=RIGHT ;;
+              D) KEY=LEFT ;;
+              *) KEY=OTHER ;;
+            esac
+          else
+            KEY=OTHER
+          fi
+        else
+          KEY=ESC
+        fi
+      else
+        KEY=ESC
+      fi
+      ;;
+    ''|$'\r'|$'\n') KEY=ENTER ;;
+    q|Q)            KEY=QUIT ;;
+    y|Y)            KEY=YES ;;
+    r|R)            KEY=REC ;;
+    k|K)            KEY=UP ;;
+    j|J)            KEY=DOWN ;;
+    *)              KEY=OTHER ;;
+  esac
+}
+
+drain_input() {
+  local _k
+  while IFS= read -rsn1 -t 0.01 _k; do :; done
+}
+
+declare -A ST=() DET=()
+LAST_REFRESH=''
+LAST_RESULT=''
+LAST_COLOR=''
+CONFIRM_QUIT=0
+TUI_VIEW='main'
+MENU_SEL=0
+MENU_COUNT=9
+PENDING_ACTION=''
+PENDING_LABEL=''
+DOC_SEL=0
+DOC_SCROLL=0
+DOC_REC_SEV=''
+DOC_REC_MENU=''
+DOC_REC_LABEL=''
+DOC_REC_REASON=''
+refresh_state() {
+  local name st det line
+  for name in "${COMPONENTS[@]}"; do
+    st=$(status_of "$name")
+    ST[$name]=$st
+    det=''
+    while IFS= read -r line; do
+      det+="$line"$'\n'
+    done < <(detail_lines "$name")
+    DET[$name]=$det
+  done
+  LAST_REFRESH=$(date +%H:%M:%S)
+}
+
+all_on_cached() {
+  local name
+  for name in "${COMPONENTS[@]}"; do
+    [[ ${ST[$name]:-off} == on ]] || return 1
+  done
+  return 0
+}
+
+term_rows() {
+  local r=''
+  r=$(tput lines 2>/dev/null || true)
+  if [[ ! $r =~ ^[0-9]+$ ]] || (( r < 10 )); then
+    r=$(stty size 2>/dev/null | awk '{print $1}')
+  fi
+  if [[ ! $r =~ ^[0-9]+$ ]] || (( r < 10 )); then r=24; fi
+  printf '%s' "$r"
+}
+
+term_cols() {
+  local c=''
+  c=$(tput cols 2>/dev/null || true)
+  if [[ ! $c =~ ^[0-9]+$ ]] || (( c < 40 )); then
+    c=$(stty size 2>/dev/null | awk '{print $2}')
+  fi
+  if [[ ! $c =~ ^[0-9]+$ ]] || (( c < 40 )); then c=100; fi
+  printf '%s' "$c"
+}
+
+clip_text() {
+  local s=$1 max=$2
+  (( max < 4 )) && max=4
+  if (( ${#s} > max )); then printf '%s…' "${s:0:max-1}"; else printf '%s' "$s"; fi
+}
+
+doc_select_first_issue() {
+  local i
+  for i in "${!DOC_SEV[@]}"; do
+    [[ ${DOC_SEV[$i]} == crit ]] && { DOC_SEL=$i; return; }
+  done
+  for i in "${!DOC_SEV[@]}"; do
+    [[ ${DOC_SEV[$i]} == warn ]] && { DOC_SEL=$i; return; }
+  done
+  DOC_SEL=0
+}
+
+doc_check_menu() { # check id, sev, evidence -> menu row index that fixes it (or empty)
+  local id=$1 sev=$2 ev=$3
+  case $id in
+    warp-svc)
+      [[ $sev == crit ]] && printf 0
+      ;;
+    warp-reg)
+      [[ $sev == crit ]] && printf 4
+      ;;
+    warp-status)
+      if [[ $sev == crit ]]; then
+        if [[ $ev == *Unable* || $ev == *"Registration Missing"* || $ev == *"Does not exist"* ]]; then
+          printf 4
+        else
+          printf 3
+        fi
+      fi
+      ;;
+    proxy-port|warp-answer)
+      [[ $sev == crit ]] && printf 3
+      ;;
+    sidecar-api|sidecar-proc|sidecar-ports)
+      [[ $sev == crit ]] && printf 5
+      ;;
+    lane)
+      [[ $sev == crit || $sev == warn ]] && printf 2
+      ;;
+    rotation)
+      [[ $sev == crit ]] && printf 3
+      ;;
+    stale-state)
+      if [[ $sev == crit ]]; then
+        printf 3
+      elif [[ $sev == warn ]]; then
+        printf 5
+      fi
+      ;;
+  esac
+  return 0
+}
+
+doc_menu_label() {
+  if [[ $1 == 0 ]]; then printf 'ON all'; else menu_label "$1"; fi
+}
+
+doc_check_suggest() { # check id, sev, evidence -> detail-pane suggestion line
+  local id=$1 sev=$2 ev=$3 m
+  m=$(doc_check_menu "$id" "$sev" "$ev")
+  if [[ -n $m ]]; then
+    printf 'use menu option: %s' "$(doc_menu_label "$m")"
+    return 0
+  fi
+  case $id in
+    burned-count)
+      [[ $sev == warn ]] && printf 'no panel repair — do NOT Rotate IP; wait UTC reset 00:00 or switch free model'
+      ;;
+    rotation)
+      [[ $sev == warn ]] && printf 'no action — wait for rotating=false; do not Rotate IP'
+      ;;
+    opencode-log)
+      [[ $sev == warn ]] && printf 'no panel repair — Esc 2x if retry loop active; check lane/limit'
+      ;;
+  esac
+  return 0
+}
+
+doc_recommend() { # sets DOC_REC_SEV/MENU/LABEL/REASON from current DOC_* arrays
+  local i id sev ev m
+  DOC_REC_SEV='ok'
+  DOC_REC_MENU=''
+  DOC_REC_LABEL=''
+  DOC_REC_REASON='no repair needed — all checks pass'
+  for i in "${!DOC_ID[@]}"; do
+    id=${DOC_ID[$i]}; sev=${DOC_SEV[$i]:-}; ev=${DOC_EV[$i]:-}
+    m=$(doc_check_menu "$id" "$sev" "$ev")
+    if [[ -n $m ]]; then
+      DOC_REC_SEV=$sev
+      DOC_REC_MENU=$m
+      DOC_REC_LABEL=$(doc_menu_label "$m")
+      DOC_REC_REASON="$id: $ev"
+      return 0
+    fi
+  done
+  for i in "${!DOC_ID[@]}"; do
+    id=${DOC_ID[$i]}; sev=${DOC_SEV[$i]:-}; ev=${DOC_EV[$i]:-}
+    case $sev in
+      crit|warn)
+        DOC_REC_SEV=$sev
+        case $id in
+          burned-count) DOC_REC_REASON="$ev — don't Rotate IP; wait UTC reset 00:00 or switch free model" ;;
+          rotation)     DOC_REC_REASON="$ev — wait for rotating=false; do not Rotate IP" ;;
+          opencode-log) DOC_REC_REASON="recent log errors — Esc 2x if retry loop active; check lane/limit" ;;
+          *)            DOC_REC_REASON="$id: $ev" ;;
+        esac
+        return 0
+        ;;
+    esac
+  done
+  return 0
+}
+
+menu_label() {
+  case $1 in
+    0) all_on_cached && printf 'OFF all' || printf 'ON all' ;;
+    1) printf 'Doctor' ;;
+    2) printf 'Lane WARP' ;;
+    3) printf 'WARP conn' ;;
+    4) printf 'WARP reg' ;;
+    5) printf 'Sidecar' ;;
+    6) printf 'Rotate IP' ;;
+    7) printf 'Session' ;;
+    8) printf 'Quit' ;;
+  esac
+}
+
+menu_note() {
+  case $1 in
+    0) all_on_cached && printf 'stop the whole stack' || printf 'start the whole stack' ;;
+    1) printf 'read-only health check (doctor)' ;;
+    2) printf 'force mode=WARP · fix AUTO 502' ;;
+    3) printf 'reconnect proxy :%s · fix does not answer' "$PROXY_PORT" ;;
+    4) printf 're-register device · fix Registration Missing' ;;
+    5) printf 'restart sidecar · fix stuck/duplicate :18130' ;;
+    6) printf 'guarded 1x rotate · only when rotating=no' ;;
+    7) printf 'stop opencode serve --service · unstick UI' ;;
+    8) printf 'exit the panel' ;;
+  esac
+}
+
+menu_needs_confirm() {
+  case $1 in
+    lane|warp_conn|warp_reg|sidecar|rotate|session) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+menu_action() {
+  case $1 in
+    0) printf 'all' ;;
+    1) printf 'doctor' ;;
+    2) printf 'lane' ;;
+    3) printf 'warp_conn' ;;
+    4) printf 'warp_reg' ;;
+    5) printf 'sidecar' ;;
+    6) printf 'rotate' ;;
+    7) printf 'session' ;;
+    8) printf 'quit' ;;
+  esac
+}
+
+menu_row() {
+  local idx=$1 label=$2 note=$3 padded
+  printf -v padded '%-14s' "$label"
+  if (( idx == MENU_SEL )); then
+    printf '  %s▸%s %s %s %s  %s%s%s' "$C_C" "$C_R" $'\e[7m' "$padded" $'\e[0m' "$C_D" "$note" "$C_R"
+  else
+    printf '    %s%s%s  %s%s%s' "$C_B" "$padded" "$C_R" "$C_D" "$note" "$C_R"
+  fi
+}
+
+tui_run() {
+  local action=$1 label=$2 rc=0 msg
+  msg=$label
+  printf '\e[?25h\e[J\n'
+  printf '  %s▶ %s%s\n' "$C_B" "$label" "$C_R"
+  case $action in
+    all)
+      if all_on_cached; then stack_down; rc=$?; else stack_up; rc=$?; fi
+      msg="${STACK_MSG:-$label}"
+      ;;
+    lane)      repair_lane; rc=$? ;;
+    warp_conn) repair_warp_conn; rc=$? ;;
+    warp_reg)  repair_warp_reg; rc=$? ;;
+    sidecar)   repair_sidecar; rc=$? ;;
+    rotate)    repair_rotate; rc=$? ;;
+    session)   repair_session; rc=$? ;;
+  esac
+  printf '\e[?25l'
+  if [[ $rc -eq 0 ]]; then
+    LAST_RESULT="last: ok — $msg"
+    LAST_COLOR=$C_G
+    sleep 1.5
+  else
+    LAST_RESULT="last: FAILED — $msg"
+    LAST_COLOR=$C_RD
+    sleep 4
+  fi
+  drain_input
+  refresh_state
+  tui_draw
+}
+
+tui_draw_main() {
+  local name st line state label note rows cols det_max first_max note_max i first rest det rtxt
+  rows=$(term_rows)
+  cols=$(term_cols)
+  det_max=$((cols - 7)); (( det_max < 20 )) && det_max=20
+  first_max=$((cols - 22)); (( first_max < 20 )) && first_max=20
+  note_max=$((cols - 22)); (( note_max < 20 )) && note_max=20
+  local FRAME=$'\e[H'
+  if (( rows >= 34 )); then
+    FRAME+=$BANNER_COLORED
+  else
+    FRAME+="$(printf '  %s%sOC · OPENCODE INFINITE%s' "$C_C" "$C_B" "$C_R")"$'\e[K\n'
+  fi
+  FRAME+="$(printf '  %s── STATUS ──────────────────────────────  %s%s' "$C_D" "$LAST_REFRESH" "$C_R")"$'\e[K\n'
+  for name in "${COMPONENTS[@]}"; do
+    st=${ST[$name]:-off}
+    if [[ $st == on ]]; then state="${C_G}● ON ${C_R}"; else state="${C_RD}○ OFF${C_R}"; fi
+    det=${DET[$name]:-}
+    first=$(clip_text "${det%%$'\n'*}" "$first_max")
+    rest=''
+    [[ $det == *$'\n'* ]] && rest=${det#*$'\n'}
+    FRAME+="$(printf '  %s%-10s%s %s  %s%s%s' "$C_B" "$name" "$C_R" "$state" "$C_D" "$first" "$C_R")"$'\e[K\n'
+    while IFS= read -r line; do
+      [[ -z $line ]] && continue
+      line=$(clip_text "$line" "$det_max")
+      FRAME+="$(printf '      %s%s%s' "$C_D" "$line" "$C_R")"$'\e[K\n'
+    done <<< "$rest"
+  done
+  FRAME+=$'\e[K\n'
+  FRAME+="$(printf '  %s── MENU · TROUBLESHOOT ───────────────────────%s' "$C_D" "$C_R")"$'\e[K\n'
+  for ((i=0; i<MENU_COUNT; i++)); do
+    label=$(menu_label "$i")
+    note=$(clip_text "$(menu_note "$i")" "$note_max")
+    FRAME+="$(menu_row "$i" "$label" "$note")"$'\e[K\n'
+  done
+  FRAME+=$'\e[K\n'
+  if [[ -n $PENDING_ACTION ]]; then
+    FRAME+="$(printf '  %sRun %s? Press y to confirm · any other key cancels%s' "$C_Y" "$PENDING_LABEL" "$C_R")"$'\e[K\n'
+  elif [[ -n $LAST_RESULT ]]; then
+    rtxt=$(clip_text "$LAST_RESULT" $((cols - 3)))
+    FRAME+="$(printf '  %s%s%s' "$LAST_COLOR" "$rtxt" "$C_R")"$'\e[K\n'
+  else
+    FRAME+=$'\e[K\n'
+  fi
+  if (( CONFIRM_QUIT )); then
+    FRAME+="$(printf '  %sQuit oc? Press y to confirm, any other key cancels%s' "$C_Y" "$C_R")"$'\e[K\n'
+  else
+    FRAME+="$(printf '  %s↑/↓ select · Enter run · q quit · Ctrl+C quit%s' "$C_D" "$C_R")"$'\e[K\n'
+  fi
+  printf '%s\e[J' "$FRAME"
+}
+
+tui_draw_doctor() {
+  local total=${#DOC_SEV[@]} rows cols avail i shown=0
+  local sev col lbl ev act id line
+  local n_ok=0 n_info=0 n_warn=0 n_crit=0
+  local sel_col='' sel_lbl='' sel_id='' det_width det_count=0
+  local sug_txt='' rec_col='' rec_txt='' rec_max
+  local -a det_ev=() det_act=() det_sug=()
+  local FRAME=''
+
+  rows=$(term_rows)
+  cols=$(term_cols)
+  doc_recommend
+  case $DOC_REC_SEV in
+    crit) rec_col=$C_RD ;;
+    warn) rec_col=$C_Y ;;
+    info) rec_col=$C_C ;;
+    *)    rec_col=$C_G ;;
+  esac
+  if [[ -n $DOC_REC_MENU ]]; then
+    rec_txt="menu option: $DOC_REC_LABEL  [r jump] — $DOC_REC_REASON"
+  elif [[ $DOC_REC_SEV == ok ]]; then
+    rec_txt="$DOC_REC_REASON"
+  else
+    rec_txt="no menu action — $DOC_REC_REASON"
+  fi
+  rec_max=$((cols - 14)); (( rec_max < 20 )) && rec_max=20
+  rec_txt=$(clip_text "$rec_txt" "$rec_max")
+  for sev in "${DOC_SEV[@]}"; do
+    case $sev in
+      ok)   n_ok=$((n_ok + 1)) ;;
+      info) n_info=$((n_info + 1)) ;;
+      warn) n_warn=$((n_warn + 1)) ;;
+      crit) n_crit=$((n_crit + 1)) ;;
+    esac
+  done
+
+  if (( total > 0 )); then
+    (( DOC_SEL < 0 )) && DOC_SEL=$((total - 1))
+    (( DOC_SEL >= total )) && DOC_SEL=0
+    det_width=$((cols - 14))
+    (( det_width < 20 )) && det_width=20
+    sev=${DOC_SEV[$DOC_SEL]}; sel_id=${DOC_ID[$DOC_SEL]}
+    ev=${DOC_EV[$DOC_SEL]:--}; act=${DOC_ACT[$DOC_SEL]:--}
+    case $sev in
+      ok)   sel_col=$C_G;  sel_lbl="OK" ;;
+      info) sel_col=$C_C;  sel_lbl="INFO" ;;
+      warn) sel_col=$C_Y;  sel_lbl="WARN" ;;
+      crit) sel_col=$C_RD; sel_lbl="CRIT" ;;
+      *)    sel_col=$C_R;  sel_lbl="?" ;;
+    esac
+    while IFS= read -r line; do det_ev+=("$line"); done < <(printf '%s\n' "$ev" | fold -s -w "$det_width")
+    while IFS= read -r line; do det_act+=("$line"); done < <(printf '%s\n' "$act" | fold -s -w "$det_width")
+    sug_txt=$(doc_check_suggest "$sel_id" "$sev" "$ev")
+    if [[ -n $sug_txt ]]; then
+      while IFS= read -r line; do det_sug+=("$line"); done < <(printf '%s\n' "$sug_txt" | fold -s -w "$det_width")
+    fi
+    det_count=$((1 + ${#det_ev[@]} + ${#det_act[@]} + ${#det_sug[@]}))
+  fi
+
+  avail=$((rows - 6 - det_count))
+  if (( total > 0 )); then
+    (( avail < 3 )) && avail=3
+    (( avail > total )) && avail=$total
+    (( DOC_SEL < DOC_SCROLL )) && DOC_SCROLL=$DOC_SEL
+    (( DOC_SEL >= DOC_SCROLL + avail )) && DOC_SCROLL=$((DOC_SEL - avail + 1))
+  else
+    avail=1
+    DOC_SEL=0
+    DOC_SCROLL=0
+  fi
+  local max_scroll=$((total - avail))
+  (( max_scroll < 0 )) && max_scroll=0
+  (( DOC_SCROLL < 0 )) && DOC_SCROLL=0
+  (( DOC_SCROLL > max_scroll )) && DOC_SCROLL=$max_scroll
+
+  FRAME=$'\e[H'
+  FRAME+="$(printf '  %sOC DOCTOR%s  read-only · %s · %d/%d' "$C_B" "$C_R" "$(date '+%H:%M:%S')" "$((total > 0 ? DOC_SEL + 1 : 0))" "$total")"$'\e[K\n'
+  FRAME+="$(printf '  %s────────────────────────────────────────────────────────────%s' "$C_D" "$C_R")"$'\e[K\n'
+  FRAME+="$(printf '  %s%sRECOMMEND%s  %s' "$C_B" "$rec_col" "$C_R" "$rec_txt")"$'\e[K\n'
+  for ((i=DOC_SCROLL; i<DOC_SCROLL+avail && i<total; i++)); do
+    sev=${DOC_SEV[$i]}; id=${DOC_ID[$i]}; ev=${DOC_EV[$i]}
+    case $sev in
+      ok)   col=$C_G;  lbl="OK  " ;;
+      info) col=$C_C;  lbl="INFO" ;;
+      warn) col=$C_Y;  lbl="WARN" ;;
+      crit) col=$C_RD; lbl="CRIT" ;;
+      *)    col=$C_R;  lbl=" ???" ;;
+    esac
+    ev=$(clip_text "$ev" $((cols - 28)))
+    if (( i == DOC_SEL )); then
+      FRAME+="$(printf '  %s▸%s %s%s%s %s%-17s%s %s%s%s' "$C_C" "$C_R" "$col" "$lbl" "$C_R" "$C_B" "$id" "$C_R" "$C_D" "$ev" "$C_R")"$'\e[K\n'
+    else
+      FRAME+="$(printf '    %s%s%s %-17s %s%s%s' "$col" "$lbl" "$C_R" "$id" "$C_D" "$ev" "$C_R")"$'\e[K\n'
+    fi
+    shown=$((shown + 1))
+  done
+  for ((i=shown; i<avail; i++)); do FRAME+=$'\e[K\n'; done
+  FRAME+=$'\e[K\n'
+  if (( total > 0 )); then
+    local first_ev=1 first_ac=1 first_sg=1
+    FRAME+="$(printf '  %s[%s]%s %s%s%s' "$sel_col" "$sel_lbl" "$C_R" "$C_B" "$sel_id" "$C_R")"$'\e[K\n'
+    for line in "${det_ev[@]}"; do
+      if (( first_ev )); then
+        FRAME+="$(printf '  %sevidence%s  %s' "$C_D" "$C_R" "$line")"$'\e[K\n'
+        first_ev=0
+      else
+        FRAME+="$(printf '            %s' "$line")"$'\e[K\n'
+      fi
+    done
+    for line in "${det_act[@]}"; do
+      if (( first_ac )); then
+        FRAME+="$(printf '  %saction%s    %s' "$C_D" "$C_R" "$line")"$'\e[K\n'
+        first_ac=0
+      else
+        FRAME+="$(printf '            %s' "$line")"$'\e[K\n'
+      fi
+    done
+    for line in "${det_sug[@]}"; do
+      if (( first_sg )); then
+        FRAME+="$(printf '  %ssuggest%s   %s' "$C_D" "$C_R" "$line")"$'\e[K\n'
+        first_sg=0
+      else
+        FRAME+="$(printf '            %s' "$line")"$'\e[K\n'
+      fi
+    done
+  fi
+  local footer
+  footer=$(printf '↑/↓ select · Enter refresh · Esc/q back · %d ok · %d info · %d warn · %d crit' "$n_ok" "$n_info" "$n_warn" "$n_crit")
+  footer=$(clip_text "$footer" $((cols - 3)))
+  FRAME+="$(printf '  %s%s%s' "$C_D" "$footer" "$C_R")"$'\e[K\n'
+  printf '%s\e[J' "$FRAME"
+}
+
+tui_draw() {
+  if [[ $TUI_VIEW == doctor ]]; then
+    tui_draw_doctor
+  else
+    tui_draw_main
+  fi
+}
+
+SAVED_STTY=''
+menu_tui() {
+  local rc
+  SAVED_STTY=$(stty -g 2>/dev/null || true)
+  [[ -n $SAVED_STTY ]] && stty -echo 2>/dev/null || true
+  trap '[[ -n ${SAVED_STTY:-} ]] && stty "$SAVED_STTY" 2>/dev/null || true; printf "\e[?25h"' EXIT
+  trap '[[ -n ${SAVED_STTY:-} ]] && stty "$SAVED_STTY" 2>/dev/null || true; printf "\e[?25h"; exit 130' INT TERM
+  printf '\e[?25l\e[H\e[2J'
+  build_banner
+  TUI_VIEW='main'
+  MENU_SEL=0
+  CONFIRM_QUIT=0
+  refresh_state
+  tui_draw
+  while :; do
+    read_key
+    if (( CONFIRM_QUIT )); then
+      if [[ $KEY == YES || $KEY == EOF ]]; then break; fi
+      CONFIRM_QUIT=0
+      tui_draw
+      continue
+    fi
+    if [[ -n $PENDING_ACTION ]]; then
+      if [[ $KEY == YES ]]; then
+        local _act=$PENDING_ACTION _lbl=$PENDING_LABEL
+        PENDING_ACTION=''
+        PENDING_LABEL=''
+        tui_run "$_act" "$_lbl"
+      else
+        PENDING_ACTION=''
+        PENDING_LABEL=''
+        tui_draw
+      fi
+      continue
+    fi
+    if [[ $TUI_VIEW == doctor ]]; then
+      case $KEY in
+        UP)
+          DOC_SEL=$((DOC_SEL - 1))
+          tui_draw
+          ;;
+        DOWN)
+          DOC_SEL=$((DOC_SEL + 1))
+          tui_draw
+          ;;
+        ENTER)
+          printf '\e[H\e[2J  %sOC DOCTOR%s · checking...\n' "$C_B" "$C_R"
+          doctor_collect
+          tui_draw
+          ;;
+        REC)
+          if [[ -n ${DOC_REC_MENU:-} ]]; then
+            MENU_SEL=$DOC_REC_MENU
+            TUI_VIEW='main'
+            LAST_RESULT="recommended: $DOC_REC_LABEL — Enter to run (confirm if asked)"
+            LAST_COLOR=$C_C
+            refresh_state
+            tui_draw
+          fi
+          ;;
+        ESC|LEFT|QUIT)
+          TUI_VIEW='main'
+          refresh_state
+          tui_draw
+          ;;
+        EOF) break ;;
+        *) ;;
+      esac
+      continue
+    fi
+    case $KEY in
+      UP)
+        MENU_SEL=$(( (MENU_SEL + MENU_COUNT - 1) % MENU_COUNT ))
+        tui_draw
+        ;;
+      DOWN)
+        MENU_SEL=$(( (MENU_SEL + 1) % MENU_COUNT ))
+        tui_draw
+        ;;
+      ENTER)
+        local act lbl
+        act=$(menu_action "$MENU_SEL")
+        case $act in
+          doctor)
+            TUI_VIEW='doctor'
+            DOC_SCROLL=0
+            printf '\e[H\e[2J  %sOC DOCTOR%s · checking...\n' "$C_B" "$C_R"
+            doctor_collect
+            doc_select_first_issue
+            tui_draw
+            ;;
+          quit)
+            CONFIRM_QUIT=1
+            tui_draw
+            ;;
+          *)
+            lbl=$(menu_label "$MENU_SEL")
+            if menu_needs_confirm "$act"; then
+              PENDING_ACTION=$act
+              PENDING_LABEL=$lbl
+              tui_draw
+            else
+              tui_run "$act" "$lbl"
+            fi
+            ;;
+        esac
+        ;;
+      QUIT)
+        CONFIRM_QUIT=1
+        tui_draw
+        ;;
+      EOF) break ;;
+      *) ;;
+    esac
+  done
+  printf '\e[?25h\e[H\e[2J'
+}
+
+menu() {
+  if [[ -t 0 && -t 1 ]]; then
+    menu_tui
+  else
+    menu_plain
+  fi
+}
+
+usage() {
+  cat <<EOF
+oc — control panel for the OpenCode infinite stack (warp-svc · warp · infinite)
+
+usage:
+  oc                     arrow panel: ↑/↓ select, Enter run, q quit (confirm), Ctrl+C quit
+                         menu: ON/OFF all · Doctor · Lane WARP · WARP conn · WARP reg ·
+                               Sidecar · Rotate IP · Session · Quit
+                         doctor: ↑/↓ check · Enter refresh · r pick recommended option · Esc/q back
+  oc status              ON/OFF card with full details
+  oc doctor [--json]     read-only troubleshooting check (WARP live trace · sidecar · burn · log)
+  oc repair <action>     lane | warp-conn | warp-reg | sidecar | rotate | session
+  oc on  <component>     start one component (refused if already ON)
+  oc off <component>     stop one component (refused if already OFF)
+  oc toggle <component>  flip one component
+  oc on all | off all    whole stack in safe order (same as the panel button)
+  oc list                list components
+
+components: ${COMPONENTS[*]}
+exit codes (on/off/toggle): 0 ok · 1 failed · 2 locked (already ON/OFF)
+exit codes (doctor):         0 ok · 1 warning · 2 critical · 3 usage/unknown
+EOF
+}
+
+# ---------- main ----------
+cmd=${1:-menu}
+[[ $# -gt 0 ]] && shift
+
+case $cmd in
+  menu) menu ;;
+  status) print_status ;;
+  doctor) cmd_doctor "$@"; exit $? ;;
+  list) printf '%s\n' "${COMPONENTS[@]}" ;;
+  on|start)
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    if [[ $1 == all ]]; then do_all on; exit $?; fi
+    do_on "$1"; exit $?
+    ;;
+  off|stop)
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    if [[ $1 == all ]]; then do_all off; exit $?; fi
+    do_off "$1"; exit $?
+    ;;
+  toggle)
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    known "$1" || { err "unknown component: $1 (choose: ${COMPONENTS[*]})"; exit 1; }
+    if [[ $(status_of "$1") == on ]]; then do_off "$1"; else do_on "$1"; fi
+    exit $?
+    ;;
+  repair)
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    case $1 in
+      lane)      repair_lane ;;
+      warp-conn) repair_warp_conn ;;
+      warp-reg)  repair_warp_reg ;;
+      sidecar)   repair_sidecar ;;
+      rotate)    repair_rotate ;;
+      session)   repair_session ;;
+      *) err "unknown repair action: $1 (choose: lane warp-conn warp-reg sidecar rotate session)"; exit 2 ;;
+    esac
+    exit $?
+    ;;
+  -h|--help|help) usage ;;
+  *) err "unknown command: $cmd"; usage >&2; exit 2 ;;
+esac
