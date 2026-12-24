@@ -6,6 +6,7 @@ Two desktop versions, one engine, one repository. Start with the version you run
 |---|---|
 | [Rune version](versions/rune.md) | The native shell: install, the bottom bar, changing the IP, settings, presets, troubleshooting. |
 | [Electron version](versions/electron.md) | The classic desktop and the terminal launchers: installers per platform, modes, recovery, file locations. |
+| [Arch-based Linux](arch-linux.md) | The tested WARP + sidecar + `oc` control-panel method for Arch, CachyOS and EndeavourOS. |
 | [Build from source](build.md) | Requirements and commands for both versions. |
 | [Releases and update feeds](releases.md) | The two manifests, what they point at, and why they stay at the repository root. |
 | [Repo map](repo-map.md) | Every top-level path and which version it belongs to. |

@@ -49,6 +49,7 @@ Full notes: [release v2.67.0](https://gitlab.com/jekooo/opencode-infinite/-/rele
 - [Repo map](docs/repo-map.md) — every top-level path, and which version it belongs to.
 - [Rune version](docs/versions/rune.md) — install, the bottom bar, settings, troubleshooting.
 - [Electron version](docs/versions/electron.md) — the installer, the terminal launchers, platforms.
+- [Arch-based Linux](docs/arch-linux.md) — the tested WARP + sidecar + `oc` control-panel setup.
 - [Build from source](docs/build.md) — both versions, from one checkout.
 - [Releases and update feeds](docs/releases.md) — why some files live at the repository root.
 

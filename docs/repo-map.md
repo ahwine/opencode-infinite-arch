@@ -6,6 +6,7 @@ One repository, two desktop versions, one engine. This is what each top-level pa
 |---|---|---|
 | `opencode-app/` | both | The source: the engine, the CLI, the web UI, the Rune shell, the Electron shell. |
 | `plugin/` | OpenCode plugin | Standalone OpenCode plugin package (server/TUI/Desktop parts + Rust sidecar) with `install.ps1`; see `plugin/README.md`. |
+| `plugin/linux/` | OpenCode plugin | Linux control panel (`oc`) for the WARP + sidecar stack; see `docs/arch-linux.md`. |
 | `opencode-app/rune/` | Rune | Native shell: `apps/desktop` is the window, `features/infinite` is the bottom bar and its dialogs. |
 | `opencode-app/packages/desktop/` | Electron | The Electron main process, installer packaging and the updater. |
 | `opencode-app/packages/app/` | both | The chat.web UI both shells load. |
