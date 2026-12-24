@@ -12,11 +12,11 @@ const REG_BLOCK_MS: u64 = 15 * 60_000;
 
 static REG_BLOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
 
-fn exe() -> String {
+fn exe() -> Option<String> {
     if cfg!(windows) {
         let fixed = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe";
         if Path::new(fixed).exists() {
-            return fixed.into();
+            return Some(fixed.into());
         }
     }
     if cfg!(target_os = "macos") {
@@ -26,19 +26,22 @@ fn exe() -> String {
             "/opt/homebrew/bin/warp-cli",
         ] {
             if Path::new(c).exists() {
-                return c.into();
+                return Some(c.into());
             }
         }
     }
-    "warp-cli".into()
+    crate::proc::on_path("warp-cli").map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn installed() -> bool {
-    Path::new(&exe()).exists()
+    exe().is_some()
 }
 
 async fn run(args: &[&str]) -> (bool, String) {
-    let mut cmd = Command::new(exe());
+    let Some(bin) = exe() else {
+        return (false, "warp-cli not found".into());
+    };
+    let mut cmd = Command::new(bin);
     cmd.args(["--accept-tos"]);
     cmd.args(args);
     cmd.stdin(std::process::Stdio::null());
