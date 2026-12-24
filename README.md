@@ -15,6 +15,32 @@ This repository ships:
 > `plugin/README.md`, the Electron/Rune app sources and the Windows launchers remain in the
 > tree as source/reference only; none of them are part of the supported method below.
 
+## Preview
+
+```text
+  ____    ____
+ / __ \  / ___|     oc — control panel for the OpenCode Infinite stack
+/ / / / | |        warp-svc · warp · infinite
+| |_| | | |___
+ \____/  \____|
+
++------------------------------------------------------------------------+
+|   OC CONTROL PANEL      warp-svc ON · warp ON · infinite ON            |
+|   > ON/OFF all          whole stack in safe order                      |
+|     Doctor              read-only health check                         |
+|     Lane WARP           force mode=WARP                                |
+|     WARP conn           reconnect proxy :40000                         |
+|     WARP reg            guarded re-register + reconnect                |
+|     Sidecar             respawn :18130/:18131                          |
+|     Rotate IP           guarded rotation                               |
+|     Session             stop opencode serve --service                  |
+|     Quit                                                               |
++------------------------------------------------------------------------+
+```
+
+The panel is interactive on a TTY and falls back to a numeric menu otherwise; `oc status`
+prints the same stack state non-interactively. Colors are stripped in the preview.
+
 ## How the stack works
 
 ```text
