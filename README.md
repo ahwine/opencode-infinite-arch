@@ -1,101 +1,233 @@
-# OpenCode Infinite
+# OpenCode Infinite — Arch Linux
 
-OpenCode Infinite keeps an OpenCode chat working when the free-tier allowance runs out. Instead of showing a visible `continue`, it changes the exit IP, checks the new route on a disposable session, and resumes the same conversation.
+A tested, Linux-only setup for running the [OpenCode Infinite](https://gitlab.com/jekooo/opencode-infinite)
+recovery engine on Arch-based distributions: **Arch, CachyOS, and EndeavourOS**.
 
-There are **two desktop versions**. They share the same engine and the same recovery behaviour; they differ in how the window is built.
+This repository ships:
 
-| | **Rune** (native) | **Electron** (classic) |
-|---|---|---|
-| Shell | Rust, drawn by `rune` | Chromium + Electron |
-| Install | setup with in-app updates (Windows), one portable executable (Linux) | one-click installer (Windows), AppImage (Linux) |
-| Current | **2.67.0** (release v2.67.0) | **2.66.1** (legacy, dropped in 2.67.0) |
-| Package | [OpenCode Infinite (Rune) Setup.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.67.0/OpenCode-Infinite-Rune-Setup.exe) | [OpenCode Infinite.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) |
-| Unpacked | about 500 MB | about 1 GB |
-| Terminal launchers | not shipped with it | [OpenCode Infinite.bat](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false), [opencode-infinite.sh](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) |
-| Guide | [docs/versions/rune.md](docs/versions/rune.md) | [docs/versions/electron.md](docs/versions/electron.md) |
+- the working **Arch Linux method** (Cloudflare WARP → sidecar → OpenCode plugin);
+- **`oc`**, a terminal control panel and troubleshooter for the stack;
+- the plugin source with a Linux `warp-cli` PATH fix;
+- a full setup and troubleshooting guide in [`docs/arch-linux.md`](docs/arch-linux.md).
 
-Both versions talk to the same CLI sidecar and use the same connection modes, so a fix in the engine lands in both.
+> **Scope: Arch-based Linux only.** This README replaces the upstream Windows/desktop
+> instructions for this repository. Upstream files such as `plugin/install.ps1`,
+> `plugin/README.md`, the Electron/Rune app sources and the Windows launchers remain in the
+> tree as source/reference only; none of them are part of the supported method below.
+
+## How the stack works
+
+```text
+OpenCode CLI / TUI / server
+  └─ plugin: ~/.config/opencode/plugins/opencode-infinite
+       └─ infinite-sidecar
+            ├─ control API   http://127.0.0.1:18130
+            ├─ gate proxy    http://127.0.0.1:18131
+            └─ WARP lane     warp-cli → http://127.0.0.1:40000
+```
+
+- **OpenCode** loads the plugin from `~/.config/opencode/plugins/opencode-infinite`
+  automatically. No `opencode.jsonc` edits are needed.
+- **`infinite-sidecar`** is the recovery engine. The plugin reports free-tier limits to it,
+  and the sidecar rotates the exit IP through the WARP proxy.
+- **Cloudflare WARP** is the exit tunnel. The repo's method uses the WARP app (`warp-svc` +
+  `warp-cli`) in MASQUE proxy mode on port `40000`.
+- **`oc`** starts/stops the components, runs read-only health checks, and performs guarded
+  repairs.
+
+## Tested environment
+
+| Component | Version |
+|---|---|
+| OS | CachyOS x86_64 (Arch-based) |
+| OpenCode CLI | `v2.6.7` |
+| Plugin | `0.3.0` |
+| Rust | `1.100.1` |
+| `cloudflare-warp-bin` | `2026.9.3927-1` |
+| Node.js / npm | `26.15.0` / `12.2.3` |
+| `jq` | `1.8.2` |
+| `iproute2` (`ss`) | `7.3.0` |
 
 ## Quick start
 
-| I want… | Use… |
+OpenCode CLI must already be installed and available as `opencode` on `PATH`.
+
+### 1. Install packages
+
+```bash
+sudo pacman -S --needed base-devel git curl jq iproute2 nodejs npm rustup
+rustup default stable
+```
+
+Install the Cloudflare WARP client:
+
+```bash
+# CachyOS repository
+sudo pacman -S --needed cloudflare-warp-bin
+
+# Arch / EndeavourOS (AUR helper)
+paru -S cloudflare-warp-bin
+```
+
+Do not install `cloudflare-warp` next to `cloudflare-warp-bin`; they conflict.
+
+Do **not** install `wireproxy` for this method. When `wireproxy` is on `PATH`, the sidecar
+prefers its `WARP_DIRECT` tunnel on port `40001` instead of the WARP app on port `40000`.
+Check:
+
+```bash
+command -v warp-cli   # /usr/bin/warp-cli
+command -v wireproxy  # must be empty
+```
+
+### 2. Clone this repository
+
+```bash
+git clone https://github.com/ahwine/opencode-infinite-arch.git
+cd opencode-infinite-arch
+```
+
+### 3. Configure WARP
+
+```bash
+sudo systemctl enable --now warp-svc
+
+# only registers when no device is present
+warp-cli registration show 2>/dev/null | grep -q 'Device ID:' || warp-cli --accept-tos registration new
+
+warp-cli --accept-tos tunnel protocol set MASQUE
+warp-cli --accept-tos mode proxy
+warp-cli --accept-tos proxy port 40000
+warp-cli --accept-tos connect
+```
+
+Wait until `warp-cli status` reports `Connected`, then verify the tunnel:
+
+```bash
+warp-cli status
+warp-cli settings | grep -E 'Mode:|tunnel protocol:'
+curl --proxy http://127.0.0.1:40000 -fsS https://www.cloudflare.com/cdn-cgi/trace \
+  | grep -E '^(warp|ip|colo)='
+```
+
+Expected values: `Connected`, `Mode: WarpProxy on port 40000`, `WARP tunnel protocol: MASQUE`,
+and `warp=on`. If registration returns HTTP `429`, wait 15 minutes before retrying.
+
+### 4. Install the plugin, build the sidecar, install `oc`
+
+Run from the repository root:
+
+```bash
+PLUGIN_DIR="$HOME/.config/opencode/plugins/opencode-infinite"
+
+mkdir -p "$PLUGIN_DIR"
+git archive HEAD plugin | tar -x --strip-components=1 -C "$PLUGIN_DIR"
+
+(cd "$PLUGIN_DIR" && npm install --omit=dev --no-audit --no-fund)
+(cd "$PLUGIN_DIR/sidecar" && cargo build --release --locked)
+
+install -Dm755 plugin/linux/oc "$HOME/.local/bin/oc"
+command -v oc
+```
+
+The sidecar binary is now at
+`~/.config/opencode/plugins/opencode-infinite/sidecar/target/release/infinite-sidecar`.
+
+### 5. Start the stack
+
+```bash
+oc on all
+oc repair lane
+oc doctor
+opencode
+```
+
+- `oc on all` starts `warp-svc` (via `sudo`), configures and connects the WARP proxy on `:40000`,
+  and spawns the sidecar with `mode=AUTO`.
+- `oc repair lane` pins the lane to `WARP`. Without it, `AUTO` can fall back to public proxies,
+  which are unreliable.
+- `oc doctor` is read-only. Exit `0` = healthy, `1` = warning, `2` = critical, `3` = usage/unknown.
+  Quit any already-running OpenCode server before relaunching `opencode` so the updated plugin and
+  sidecar load.
+- If `command -v oc` prints nothing, add `$HOME/.local/bin` to `PATH`.
+
+Inside OpenCode, use `/infinite status` or `/infinite new-ip` to check or rotate the exit.
+
+## `oc` control panel
+
+```text
+oc                       interactive panel (↑/↓, Enter, q, y, Esc, Ctrl+C)
+oc status                full ON/OFF card with WARP and sidecar details
+oc doctor [--json]       read-only health check
+oc list                  list components: warp-svc, warp, infinite
+oc on  <component|all>   start one component or the whole stack
+oc off <component|all>   stop one component or the whole stack
+oc toggle <component>    flip one component
+oc repair lane           force mode=WARP
+oc repair warp-conn      reconnect WARP proxy on :40000
+oc repair warp-reg       guarded WARP re-register + reconnect
+oc repair sidecar        restart the sidecar; refuses if 18130/18131 stay bound
+oc repair rotate         one guarded rotation (rotating=false, lane=WARP, live trace warp=on)
+oc repair session        stop `opencode serve --service` so the UI can restart cleanly
+```
+
+`oc` runs `sudo` directly for `systemctl` actions and never reads or stores the password.
+Environment overrides: `OC_SIDECAR_BIN`, `OC_CONTROL_BASE`, `OC_PROXY_PORT`,
+`OC_WARP_SVC_UNIT`, `OC_DOCTOR_BURNED_WARN`, `OC_DOCTOR_LOG_WINDOW_MIN`.
+
+## Troubleshooting at a glance
+
+Run `oc doctor` first; it checks `warp-svc`, registration, proxy port `40000`, a live trace
+through the proxy, sidecar API/process/ports, lane, rotation state, burned exits, and recent
+OpenCode log errors.
+
+| Symptom | Action |
 |---|---|
-| The small, fast desktop app | **Rune**, run [OpenCode Infinite (Rune) Setup.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.67.0/OpenCode-Infinite-Rune-Setup.exe) |
-| The legacy Electron app (last release: 2.66.1) | **Electron desktop**, run [OpenCode Infinite.exe](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) |
-| A single file that runs in a terminal | [OpenCode Infinite.bat](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) on Windows or [opencode-infinite.sh](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) on Linux |
-| To continue a chat after a free-tier limit | either desktop with **Auto** enabled |
-| To use the same recovery engine inside normal OpenCode (CLI/TUI + Desktop) | the plugin in [`plugin/`](plugin/README.md): `powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\install.ps1 -Run` |
+| `warp-svc` inactive | `oc on warp-svc` or `oc on all` |
+| Registration missing / invalid | `oc repair warp-reg` (wait 15 min after HTTP `429`) |
+| WARP proxy `:40000` down / trace fails | `oc repair warp-conn` |
+| Lane `AUTO` + `PROXY`, or frequent 502s | `oc repair lane` |
+| Sidecar API down or duplicate process | Check `ss -ltnp \| grep -E ':(18130\|18131)\b'`, then `oc repair sidecar` |
+| `rotating=true` stuck | Wait; do not rotate. If WARP trace is healthy and it stays stuck >90 s, `oc repair sidecar` |
+| OpenCode retry loop / stuck service | Press `Esc` twice in the TUI, then `oc repair session` if still stuck |
+| `burned >= 40` | Stop manual rotations (2–3 max); wait for UTC 00:00 reset or switch free model |
 
-Verify a download against `SHA256SUMS` before running it.
+Full explanations, guarded rules, and raw checks are in [`docs/arch-linux.md`](docs/arch-linux.md).
 
-The plugin is a standalone package inside this repository: it rotates the exit through the built-in
-WARP tunnel, Tor or public proxies, auto-retries the same request on `provider.free-limit`, and
-exposes `/infinite status | start | stop | new-ip | auto | warp | tor | proxy | direct | forget`,
-with a live status block in the terminal's right sidebar. See
-[`plugin/README.md`](plugin/README.md).
+## Why this method
 
-## What's new in 2.67.0
+- **System WARP instead of `wireproxy`**: once enabled, `warp-svc` is a normal systemd service
+  that survives reboots, and the sidecar already drives `warp-cli` on port `40000`.
+- **MASQUE + proxy mode**: matches the sidecar's `warp.rs` fixed port and avoids the legacy
+  protocol.
+- **Plugin auto-discovery**: the plugin lives in `~/.config/opencode/plugins/`; OpenCode updates
+  do not overwrite it and `opencode.jsonc` stays clean.
+- **Single sidecar on `18130`/`18131`**: control API and gate proxy stay predictable; `oc`
+  refuses to spawn a duplicate.
+- **Linux PATH fix**: `warp-cli` is resolved through `PATH`, so `/usr/bin/warp-cli` works
+  regardless of working directory.
 
-- **Upstream OpenCode `v2.6.2` sync (!134)**: `opencode-app` is unified on upstream OpenCode `v2.6.2` with the native Rune desktop shell (legacy Electron desktop package dropped). The bundled CLI sidecar ships as `opencode v2.6.2` (`latest` channel) to keep standard gateway formatting.
-- **Classical TLS handshake fallback (!133)**: falls back to a classical TLS handshake on filtered networks that drop post-quantum handshakes, fixing connection drops.
-- **Auto prompt toggle and resource path fixes (!134)**: turning off the Auto prompt toggle no longer injects an empty instruction, resource staging paths are aligned, and `sync-opencode.ts` is included for future upstream syncs.
-- **In-app updater feed restored**: the Rune updater now checks `gitlab.com/jekooo/opencode-infinite/-/raw/main/release/opencode/desktop-rune/latest.json` (`channel: latest`, unsigned SHA-256 verification) so future releases update from this fork.
-- **Linux CI script modes**: restored executable bits (`100755`) on repository scripts for the Linux runner.
+## Repository layout
 
-Full notes: [release v2.67.0](https://gitlab.com/jekooo/opencode-infinite/-/releases/v2.67.0).
+```text
+docs/arch-linux.md             full Arch setup, command reference, troubleshooting
+plugin/linux/oc                Linux control panel and troubleshooter
+plugin/sidecar/src/warp.rs     warp-cli PATH resolution fix
+plugin/                        OpenCode plugin source
+```
 
-## Documentation
+## Upstream, changes, and license
 
-- [Repo map](docs/repo-map.md) — every top-level path, and which version it belongs to.
-- [Rune version](docs/versions/rune.md) — install, the bottom bar, settings, troubleshooting.
-- [Electron version](docs/versions/electron.md) — the installer, the terminal launchers, platforms.
-- [Arch-based Linux](docs/arch-linux.md) — the tested WARP + sidecar + `oc` control-panel setup.
-- [Build from source](docs/build.md) — both versions, from one checkout.
-- [Releases and update feeds](docs/releases.md) — why some files live at the repository root.
+This repository is based on [`jekooo/opencode-infinite`](https://gitlab.com/jekooo/opencode-infinite)
+(GitLab). It is a standalone GitHub repository, not a GitHub fork, and is not endorsed by the
+upstream author.
 
-## Contents of the release
+Changes made here:
 
-Each app is one file: click its name to download it, then run it. GitLab stores the files with dashes instead of spaces.
+- Arch Linux setup and troubleshooting guide (`docs/arch-linux.md`);
+- `oc` Linux control panel (`plugin/linux/oc`);
+- `warp-cli` PATH lookup fix in the sidecar;
+- Arch-only README.
 
-| System | File | Version |
-|---|---|---|
-| Windows 10/11 x64 (installer, updates itself) | [**OpenCode Infinite (Rune) Setup.exe**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.67.0/OpenCode-Infinite-Rune-Setup.exe) | Rune **2.67.0** |
-| Linux x64 | [**OpenCode Infinite (Rune)**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/OpenCode-Infinite-Rune) | Rune **2.66.1** (previous release) |
-| Windows 10/11 x64 | [**OpenCode Infinite.exe**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe) | Electron **2.66.1** (legacy) |
-| Linux x64 | [**OpenCode Infinite.AppImage**](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.AppImage) | Electron **2.66.1** (legacy) |
-| Windows (terminal) | [**OpenCode Infinite.bat**](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) | launcher |
-| Linux (terminal) | [**opencode-infinite.sh**](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) | launcher |
-| macOS 13+ Apple Silicon | [`opencode-desktop-mac-arm64.app.tar`](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.60.31/opencode-desktop-mac-arm64.app.tar) | Electron **2.2.32** (previous release) |
-| macOS 13+ Intel | [`opencode-desktop-mac-x64.app.tar`](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.60.31/opencode-desktop-mac-x64.app.tar) | Electron **2.2.32** (previous release) |
-
-The Rune setup for Windows installs per user into `%LOCALAPPDATA%\Programs\OpenCode Rune`, with Start menu and desktop shortcuts. Rune for Linux is a portable executable: the first start unpacks the app into `~/.local/share/rune-opencode-portable` and every start after that opens it directly. The Electron installer for Windows installs per user without asking anything and opens the app. The AppImage runs as it is (`chmod +x` first). Both apps update themselves: Rune from `latest-rune.yml`, Electron from `latest.yml` (Windows) and `latest-linux.yml` (Linux).
-
-macOS builds need a Mac to compile, so this release has none; the macOS Electron 2.2.32 above still works. Neither app is code-signed: verify the SHA-256 in `SHA256SUMS` before running it.
-
-## Terminal launchers (legacy)
-
-From before Rune existed: one file, no installation, the same recovery engine. `OpenCode Infinite.bat` is the Windows launcher, `opencode-infinite.sh` the Linux one; both pull in the normal OpenCode CLI themselves. The last build of each, and the Electron installer from that same release line, still work:
-
-| System | File | Version |
-|---|---|---|
-| Windows | [`OpenCode Infinite.bat`](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat?inline=false) | latest, from the repository |
-| Linux | [`opencode-infinite.sh`](https://gitlab.com/jekooo/opencode-infinite/-/raw/main/opencode-infinite.sh?inline=false) | latest, from the repository |
-| Windows 10/11 x64 (previous Electron installer) | [`OpenCode-Infinite-Desktop.exe`](https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.60.31/OpenCode-Infinite-Desktop.exe) | Electron **2.2.32** (previous release) |
-
-See [docs/versions/electron.md](docs/versions/electron.md#terminal-launchers) for the install commands.
-
-## Security and privacy
-
-Nothing is collected and nothing is phoned home. The app talks to the model providers you configure and, when a limit is hit, to the tunnel you picked. Credentials stay on disk in the OpenCode profile (`auth.json`, `service.json`) and are never sent anywhere else.
-
-## Credits
-
-- **jeko** — project author and maintainer.
-- **Richard-NDC** — the Rune desktop integration, the shared recovery engine, provider fixes and releases.
-- **S1lent** — the Windows terminal launcher.
-
-Built around [OpenCode](https://github.com/anomalyco/opencode); the native shell is built on `rune`.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+Upstream copyright and license remain in place. The root [`LICENSE`](LICENSE) is GNU GPL v3;
+the plugin is GPL-3.0-only. See the upstream repository for the original project and credits.
