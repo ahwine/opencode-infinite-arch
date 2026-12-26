@@ -43,7 +43,7 @@ fn unpack(base: &Path, dir: &Path) -> Result<(), String> {
     // One start unpacks at a time: a second click (or a start while Windows Defender still scans the
     // first copy) used to delete the folder the first one had just finished, then fail on its rename
     // with "the directory is not empty" (os error 145).
-    let _lock = Lock::take(&base.join(format!("{VERSION}.lock")));
+    let _lock = Lock::take(&base.join(format!("{VERSION}.lock")))?;
     if dir.join(DONE).is_file() {
         return Ok(());
     }
@@ -72,7 +72,11 @@ fn replace(dir: &Path, tmp: &Path) -> Result<(), String> {
         }
         if dir.exists() && std::fs::remove_dir_all(dir).is_err() {
             let aside = PathBuf::from(format!("{}.stale-{}-{attempt}", dir.display(), std::process::id()));
-            let _ = std::fs::rename(dir, &aside);
+            if let Err(e) = std::fs::rename(dir, &aside) {
+                last = format!("could not move aside existing dir: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
         }
         match std::fs::rename(tmp, dir) {
             Ok(()) => return Ok(()),
@@ -83,31 +87,61 @@ fn replace(dir: &Path, tmp: &Path) -> Result<(), String> {
     Err(format!("Could not move the app into {}: {last}. Close OpenCode Rune and try again.", dir.display()))
 }
 
-/// A lock file held while unpacking. A lock older than five minutes was left by a start that died.
-struct Lock(Option<PathBuf>);
+/// A lock file held while unpacking. Each owner writes a unique token so `Drop` only removes
+/// its own lock, never one acquired by another process after staleness eviction.
+struct Lock {
+    path: PathBuf,
+    token: String,
+}
 
 impl Lock {
-    fn take(path: &Path) -> Lock {
+    fn take(path: &Path) -> Result<Lock, String> {
+        let token = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
         for _ in 0..600 {
-            if std::fs::OpenOptions::new().write(true).create_new(true).open(path).is_ok() {
-                return Lock(Some(path.to_path_buf()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    let _ = f.write_all(token.as_bytes());
+                    let _ = f.sync_all();
+                    return Ok(Lock {
+                        path: path.to_path_buf(),
+                        token,
+                    });
+                }
+                Err(_) => {
+                    let stale = std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 300);
+                    if stale {
+                        let _ = std::fs::remove_file(path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
             }
-            let stale = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 300);
-            if stale {
-                let _ = std::fs::remove_file(path);
-                continue;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        // Two minutes waiting on another start: unpack anyway rather than never open.
-        Lock(None)
+        Err(format!(
+            "Timed out waiting for another OpenCode Rune unpack lock ({}). Close the other instance and retry.",
+            path.display()
+        ))
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_file(path);
+        if let Ok(current) = std::fs::read_to_string(&self.path)
+            && current.trim() == self.token
+        {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }

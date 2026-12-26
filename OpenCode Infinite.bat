@@ -2398,10 +2398,19 @@ if "%PCODE%"=="9009" set "PTXT=%T_380%"
 REM After v2.60.1: echo, not :msg. The shims always pass --quiet and :msg prints nothing in quiet mode, so a failed preset was silent.
 call echo %PTXT%
 :preset_clean
+REM v3.1 (BAT-001/BAT-002): the same teardown as :quit, and never another instance's lock or egress.
+if defined LOCK_FOREIGN goto :preset_clean_own
+call :tor_stop
+if /i "%EGRESS%"=="WIREGUARD" call :vpn_stop
+if /i "%EGRESS%"=="VPNGATE" call :vpn_stop & if defined OURWBRIDGE call :warp_bridge_stop
+if exist "%STATE_DIR%\lock\" rmdir /s /q "%STATE_DIR%\lock" >nul 2>&1
+:preset_clean_own
+REM A second window keeps its own private oc_launched.pid even when LOCK_FOREIGN is set.
+if not defined LOCK_FOREIGN call :stop_launched preset-exit
+if defined LOCK_FOREIGN if defined BASE_STATE call :stop_launched preset-exit
 call :restore_env
 call :watch_stop
 if defined POPPED popd
-if exist "%STATE_DIR%\lock\" rmdir /s /q "%STATE_DIR%\lock" >nul 2>&1
 if defined OC_OLDCP chcp %OC_OLDCP% >nul 2>&1
 endlocal & exit /b %PCODE%
 
@@ -2485,7 +2494,11 @@ goto :eof
 :db_quarantine
 set "DBFIXED="
 if not exist "%LOGFILE%" goto :eof
-findstr /c:"has no session table" "%LOGFILE%" >nul 2>&1
+REM v3.1 (BAT-003): only lines written by this run count (from SIZE_BEFORE), never a stale match.
+set "OC_QLOG=%LOGFILE%"
+set "OC_QOFF=%SIZE_BEFORE%"
+if not defined OC_QOFF set "OC_QOFF=0"
+"%PSX%" -NoProfile -Command "try{ $f=$env:OC_QLOG; $off=[int64]$env:OC_QOFF; if($off -lt 0){ $off=0 }; $t=''; $fs=[IO.File]::Open($f,'Open','Read','ReadWrite'); try{ if($off -gt $fs.Length){ $off=0 }; if($fs.Length -gt $off){ [void]$fs.Seek($off,'Begin'); $sr=New-Object IO.StreamReader($fs); try{ $t=$sr.ReadToEnd() } finally { $sr.Dispose() } } } finally { $fs.Dispose() }; if($t -match 'has no session table'){ exit 0 }; exit 1 }catch{ exit 1 }" >nul 2>&1
 if errorlevel 1 goto :eof
 set "OC_QDB=%DATA_DIR%\opencode.db"
 "%PSX%" -NoProfile -Command "$p=$env:OC_QDB; $t=(Get-Date).ToString('yyyyMMdd-HHmmss'); foreach($f in @($p,($p+'-wal'),($p+'-shm'))){ if(Test-Path -LiteralPath $f){ try{ Move-Item -LiteralPath $f -Destination ($f+'.incompatible-'+$t) -Force -ErrorAction Stop }catch{ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } } }; if(Test-Path -LiteralPath $p){ exit 1 } else { exit 0 }"
@@ -2493,6 +2506,8 @@ if errorlevel 1 goto :eof
 set "DBFIXED=1"
 call echo %T_DBQ%
 call :log "database without a session table moved aside as opencode.db.incompatible-*" run
+REM v3.1 (BAT-003): drop the matched line(s) so an old log cannot trigger a quarantine again.
+"%PSX%" -NoProfile -Command "try{ $f=$env:OC_QLOG; if(Test-Path -LiteralPath $f){ $t=[IO.File]::ReadAllText($f); $o=@($t -split [char]10 | Where-Object { $_ -notmatch 'has no session table' }); [IO.File]::WriteAllText($f, ($o -join [char]10)) } }catch{}" >nul 2>&1
 goto :eof
 
 :exit_rotate
@@ -4455,7 +4470,9 @@ call :msg %T_171%
 REM Pinned: the pin moves with the LTS line; bump the version tag when
 REM nodejs.org retires v22 (the MSI filename embeds the version).
 set "NODE_MSI_URL=https://nodejs.org/dist/v22.13.1/node-v22.13.1-x86.msi"
+set "NODE_MSI_SHA256=79c36ea6aa2ede10b416bdae55b568ab31798ede2697440b266312bba95ef580"
 set "NODE_MSI=%TEMP%\node_x86.msi"
+set "NODE_MSI_USE="
 if exist "%NODE_MSI%" del /f /q "%NODE_MSI%" >nul 2>&1
 set "KEEP_HP=%HTTP_PROXY%"
 set "KEEP_SP=%HTTPS_PROXY%"
@@ -4478,11 +4495,29 @@ set "HTTP_PROXY=%KEEP_HP%"
 set "HTTPS_PROXY=%KEEP_SP%"
 set "NOK=0"
 if exist "%NODE_MSI%" for %%M in ("%NODE_MSI%") do if not "%%~zM"=="" if %%~zM GTR 1000000 set "NOK=1"
-if not "%NOK%"=="1" goto :node_done
-call :msg %T_174%
+if not "%NOK%"=="1" goto :node_msi_done
 set "OC_MSI=%NODE_MSI%"
-"%PSX%" -NoProfile -Command "if(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ try{Start-Process msiexec.exe -ArgumentList ('/i ' + [char]34 + $env:OC_MSI + [char]34 + ' /qn /norestart') -Wait}catch{} }" >nul 2>&1
+set "OC_MSI_SHA=%NODE_MSI_SHA256%"
+REM v3.1 (BAT-005): pinned SHA-256 plus a valid OpenJS/Microsoft signature before elevation.
+"%PSX%" -NoProfile -Command "try{ $f=$env:OC_MSI; if((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash -ine $env:OC_MSI_SHA){ exit 3 }; $s=Get-AuthenticodeSignature -LiteralPath $f; if($s.Status -ne 'Valid'){ exit 1 }; if(-not $s.SignerCertificate){ exit 2 }; if([string]$s.SignerCertificate.Subject -notmatch 'O=(OpenJS Foundation|Node[.]js Foundation|Microsoft Corporation)'){ exit 2 }; exit 0 }catch{ exit 1 }" >nul 2>&1
+if errorlevel 1 goto :node_msi_bad
+REM v3.1 (BAT-005): use an unpredictable name, elevate through UAC and check msiexec's exit code.
+set "NODE_MSI_USE=%TEMP%\node_%RANDOM%%RANDOM%.msi"
+move /y "%NODE_MSI%" "%NODE_MSI_USE%" >nul 2>&1
+if errorlevel 1 set "NODE_MSI_USE=%NODE_MSI%"
+set "OC_MSI=%NODE_MSI_USE%"
+call :msg %T_174%
+"%PSX%" -NoProfile -Command "$p=$null; try{ $p=Start-Process msiexec.exe -ArgumentList ('/i ' + [char]34 + $env:OC_MSI + [char]34 + ' /qn /norestart') -Verb RunAs -PassThru -Wait }catch{}; if(-not $p){ exit 9009 }; exit [int]$p.ExitCode" >nul 2>&1
+set "NODERC=%errorlevel%"
+if "%NODERC%"=="0" goto :node_msi_done
+if "%NODERC%"=="3010" goto :node_msi_done
+call :log "node msi exit %NODERC%" install
+goto :node_msi_done
+:node_msi_bad
+call :log "node msi rejected: signature or sha256 check failed" install
+:node_msi_done
 del /f /q "%NODE_MSI%" >nul 2>&1
+if defined NODE_MSI_USE if not "%NODE_MSI_USE%"=="%NODE_MSI%" del /f /q "%NODE_MSI_USE%" >nul 2>&1
 REM Either route: refresh the session PATH with the standard homes.
 :node_done
 set "PATH=%PATH%;%ProgramFiles%\nodejs;%APPDATA%\npm"
@@ -4577,9 +4612,13 @@ for /f "usebackq delims=" %%c in ("%OCCAND%") do set /a OCN+=1
 REM Several candidates: probe each one, the highest version wins.
 for /f "usebackq delims=" %%c in ("%OCCAND%") do call :oc_probe "%%c"
 :fo_ver
+REM v3.1 (BAT-004): fall back to the previous binary only when this scan found no candidate at all.
+REM When candidates existed but every :oc_probe rejected them, OC_CMD/OC_VER stay empty and reinstall runs.
+set "OC_HADCAND=0"
+if exist "%OCCAND%" for /f "usebackq delims=" %%c in ("%OCCAND%") do set "OC_HADCAND=1"
 del /f /q "%OCCAND%" >nul 2>&1
-if not defined OC_CMD if defined OC_PREV if exist "%OC_PREV%" set "OC_CMD=%OC_PREV%"
-if not defined OC_VER if defined OC_CMD if defined OC_PREV_VER if "%OC_CMD%"=="%OC_PREV%" set "OC_VER=%OC_PREV_VER%"
+if not defined OC_CMD if not "%OC_HADCAND%"=="1" if defined OC_PREV if exist "%OC_PREV%" set "OC_CMD=%OC_PREV%"
+if not defined OC_VER if not "%OC_HADCAND%"=="1" if defined OC_CMD if defined OC_PREV_VER if "%OC_CMD%"=="%OC_PREV%" set "OC_VER=%OC_PREV_VER%"
 if defined OC_CMD if not defined OC_VER (
     set "OC_CAN=%OC_CMD%"
     call :oc_version

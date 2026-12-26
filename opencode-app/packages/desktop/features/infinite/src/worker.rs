@@ -168,10 +168,10 @@ pub fn load_look() -> LookSettings {
     s
 }
 
-pub fn save_look(s: &LookSettings) {
+pub fn save_look_checked(s: &LookSettings) -> Result<(), String> {
     let file = look_file();
     if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let body = json!({
         "dialogOpacity": s.dialog_opacity,
@@ -194,10 +194,26 @@ pub fn save_look(s: &LookSettings) {
         "verboseStatus": s.verbose_status,
         "winDictation": s.win_dictation,
     });
-    let _ = std::fs::write(file, serde_json::to_string_pretty(&body).unwrap_or_default());
+    let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&file, &text).map_err(|fe| format!("{e}; fallback: {fe}"))?;
+    }
+    Ok(())
 }
 
+pub fn save_look(s: &LookSettings) {
+    if let Err(e) = save_look_checked(s) {
+        eprintln!("save_look failed: {e}");
+    }
+}
+
+static HISTORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn load_history() -> Vec<HistoryEntry> {
+    let _g = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(raw) = std::fs::read_to_string(history_file()) else {
         return Vec::new();
     };
@@ -217,6 +233,7 @@ pub fn load_history() -> Vec<HistoryEntry> {
 }
 
 pub fn append_history(mode: &str, ok: bool, ip: &str) -> Vec<HistoryEntry> {
+    let _g = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -224,7 +241,23 @@ pub fn append_history(mode: &str, ok: bool, ip: &str) -> Vec<HistoryEntry> {
     let h = (secs / 3600) % 24;
     let m = (secs / 60) % 60;
     let s = secs % 60;
-    let mut entries = load_history();
+    let mut entries = std::fs::read_to_string(history_file())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .take(10)
+                .map(|v| HistoryEntry {
+                    time_label: v["time"].as_str().unwrap_or("").to_string(),
+                    mode: v["mode"].as_str().unwrap_or("").to_string(),
+                    ok: v["ok"].as_bool().unwrap_or(false),
+                    ip: v["ip"].as_str().unwrap_or("").to_string(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     entries.insert(
         0,
         HistoryEntry {
@@ -243,8 +276,23 @@ pub fn append_history(mode: &str, ok: bool, ip: &str) -> Vec<HistoryEntry> {
         .iter()
         .map(|e| json!({ "time": e.time_label, "mode": e.mode, "ok": e.ok, "ip": e.ip }))
         .collect();
-    let _ = std::fs::write(file, serde_json::to_string_pretty(&arr).unwrap_or_default());
+    if let Ok(text) = serde_json::to_string_pretty(&arr) {
+        let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &text).is_err() || std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = std::fs::write(&file, &text) {
+                eprintln!("append_history failed: {e}");
+            }
+        }
+    }
     entries
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckSource {
+    Poll,
+    Manual,
+    Stop,
 }
 
 #[derive(Clone, Debug)]
@@ -254,7 +302,6 @@ pub enum WorkerMsg {
         /// The person picked Auto; the bar highlights Auto instead of the route it found.
         auto_route: bool,
         auto_rotate: bool,
-        fast_rotate: bool,
         attempts: i64,
         country: String,
         custom: String,
@@ -274,6 +321,7 @@ pub enum WorkerMsg {
         token_stats: infinite_core::watch::TokenStats,
         look: LookSettings,
         history: Vec<HistoryEntry>,
+        generation: u64,
     },
     ModeResult {
         selected: String,
@@ -293,13 +341,11 @@ pub enum WorkerMsg {
         ip: String,
         /// The engine's mode now: Auto at startup can pick a route after the view booted.
         mode: String,
-        /// True when a person asked for this check. The 20 s poll reports the same way, and it must
-        /// not clear `busy` or the status line of an action the person started while it ran.
-        manual: bool,
+        source: CheckSource,
+        generation: u64,
     },
     OptionsSaved {
         auto_rotate: bool,
-        fast_rotate: bool,
         attempts: i64,
         country: String,
         custom: String,
@@ -314,6 +360,8 @@ pub enum WorkerMsg {
         message: String,
         ok: bool,
         toggle: bool,
+        generation: u64,
+        keep_busy: bool,
     },
     StatusRefreshed {
         provider_status: Value,
@@ -326,6 +374,7 @@ pub enum WorkerMsg {
         ok: bool,
         appended: String,
         message: String,
+        generation: u64,
     },
     ProvidersResult {
         ok: bool,
@@ -345,6 +394,7 @@ pub enum WorkerMsg {
         forever: bool,
         message: String,
         ip: Option<String>,
+        stop_gen: u64,
     },
 }
 
@@ -498,11 +548,13 @@ pub fn spawn_boot(
                     forever: ev.forever,
                     message: ev.message,
                     ip: ev.ip,
+                    stop_gen: infinite_core::engine::stop_generation(),
                 },
             );
         }),
     );
 
+    let generation = action_gen();
     infinite_core::watch::runtime().spawn(async move {
         let _ = infinite_core::providers::ensure_providers().await;
         let prep = infinite_core::engine::prepare_mode().await.unwrap_or(Value::Null);
@@ -514,7 +566,6 @@ pub fn spawn_boot(
         let opts = infinite_core::engine::get_options().unwrap_or(Value::Null);
         let auto_rotate = opts["auto"].as_bool().unwrap_or(true);
         let auto_route = opts["autoRoute"].as_bool().unwrap_or(false);
-        let fast_rotate = opts["fast"].as_bool().unwrap_or(false);
         let attempts = opts["attempts"].as_i64().unwrap_or(20);
         let country = opts["country"].as_str().unwrap_or("").to_string();
         let custom = opts["custom"].as_str().unwrap_or("").to_string();
@@ -558,7 +609,6 @@ pub fn spawn_boot(
                 mode,
                 auto_route,
                 auto_rotate,
-                fast_rotate,
                 attempts,
                 country,
                 custom,
@@ -578,6 +628,7 @@ pub fn spawn_boot(
                 token_stats,
                 look,
                 history,
+                generation,
             },
         );
     });
@@ -797,6 +848,7 @@ pub fn spawn_new_ip(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
             .unwrap_or_default();
+        infinite_core::engine::clear_stop();
         let res = infinite_core::engine::new_ip().await;
         let after = infinite_core::engine::get_mode()
             .ok()
@@ -877,7 +929,7 @@ pub fn spawn_fix_connection(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
 }
 
 pub fn spawn_stop_lock(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
-    ACTION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let generation = ACTION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     infinite_core::engine::cancel_rotation();
     // A running action keeps the lock until it ends (its guard frees it), as in the Electron app;
     // a new action meanwhile answers "Another action is still running". Only a stale lock is freed.
@@ -897,14 +949,15 @@ pub fn spawn_stop_lock(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
                 },
                 ip: checked["ip"].as_str().unwrap_or("").to_string(),
                 mode: current_mode(),
-                manual: true,
+                source: CheckSource::Stop,
+                generation,
             },
         );
     });
 }
 
 pub fn spawn_stop_rotate_forever(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
-    ACTION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let generation = ACTION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let stopped = infinite_core::engine::stop_rotate_forever().unwrap_or(Value::Null);
     let msg = stopped["message"]
         .as_str()
@@ -917,7 +970,6 @@ pub fn spawn_stop_rotate_forever(tx: mpsc::Sender<WorkerMsg>, waker: Option<Wake
             &waker,
             WorkerMsg::OptionsSaved {
                 auto_rotate: saved["auto"].as_bool().unwrap_or(true),
-                fast_rotate: saved["fast"].as_bool().unwrap_or(false),
                 attempts: saved["attempts"].as_i64().unwrap_or(20),
                 country: saved["country"].as_str().unwrap_or("").to_string(),
                 custom: saved["custom"].as_str().unwrap_or("").to_string(),
@@ -932,12 +984,16 @@ pub fn spawn_stop_rotate_forever(tx: mpsc::Sender<WorkerMsg>, waker: Option<Wake
                 message: msg,
                 ok: true,
                 toggle: true,
+                generation,
+                keep_busy: false,
             },
         );
     });
 }
 
 pub fn spawn_check_ip(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>, manual: bool) {
+    let generation = action_gen();
+    let source = if manual { CheckSource::Manual } else { CheckSource::Poll };
     infinite_core::watch::runtime().spawn(async move {
         match infinite_core::engine::check_ip().await {
             Ok(v) => send_wake(
@@ -948,7 +1004,8 @@ pub fn spawn_check_ip(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>, manual:
                     message: v["message"].as_str().unwrap_or("").to_string(),
                     ip: v["ip"].as_str().unwrap_or("").to_string(),
                     mode: current_mode(),
-                    manual,
+                    source,
+                    generation,
                 },
             ),
             Err(e) => send_wake(
@@ -959,7 +1016,8 @@ pub fn spawn_check_ip(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>, manual:
                     message: e,
                     ip: String::new(),
                     mode: current_mode(),
-                    manual,
+                    source,
+                    generation,
                 },
             ),
         }
@@ -969,7 +1027,6 @@ pub fn spawn_check_ip(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>, manual:
 #[derive(Clone, Debug)]
 pub struct SaveOptionsInput {
     pub auto: bool,
-    pub fast: bool,
     pub attempts: i64,
     pub country: String,
     pub custom: String,
@@ -988,6 +1045,8 @@ pub fn spawn_save_options(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>, inp
     spawn_save_and_reapply(tx, waker, input, None);
 }
 
+static OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Saves, then picks `reapply` again when it is the mode in use, so a saved Proxy or SOCKS5 list
 /// takes effect at once, as Electron's Settings does (`packages/app/src/shell/settings-dialog.tsx`).
 pub fn spawn_save_and_reapply(
@@ -996,30 +1055,36 @@ pub fn spawn_save_and_reapply(
     input: SaveOptionsInput,
     reapply: Option<&'static str>,
 ) {
+    let generation = action_gen();
     infinite_core::watch::runtime().spawn(async move {
-        let mut opts = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
-        if let Some(obj) = opts.as_object_mut() {
-            obj.insert("auto".into(), Value::Bool(input.auto));
-            obj.insert("fast".into(), Value::Bool(input.fast));
-            obj.insert("attempts".into(), serde_json::json!(input.attempts.clamp(15, 50)));
-            obj.insert("country".into(), Value::String(input.country));
-            obj.insert("custom".into(), Value::String(input.custom));
-            obj.insert("rotateUrl".into(), Value::String(input.rotate_url));
-            obj.insert("socks".into(), Value::String(input.socks));
-            obj.insert("vpnLocations".into(), Value::String(input.vpn_locations));
-            obj.insert("warpEngine".into(), Value::String(input.warp_engine));
-            obj.insert("warpStable".into(), Value::Bool(input.warp_stable));
-            obj.insert("rotateForever".into(), Value::Bool(input.rotate_forever));
-            obj.insert("autoResumeGoal".into(), Value::Bool(input.auto_resume_goal));
+        let res = {
+            let _g = OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut opts = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
+            if let Some(obj) = opts.as_object_mut() {
+                obj.insert("auto".into(), Value::Bool(input.auto));
+                obj.insert("attempts".into(), serde_json::json!(input.attempts.clamp(15, 50)));
+                obj.insert("country".into(), Value::String(input.country));
+                obj.insert("custom".into(), Value::String(input.custom));
+                obj.insert("rotateUrl".into(), Value::String(input.rotate_url));
+                obj.insert("socks".into(), Value::String(input.socks));
+                obj.insert("vpnLocations".into(), Value::String(input.vpn_locations));
+                obj.insert("warpEngine".into(), Value::String(input.warp_engine));
+                obj.insert("warpStable".into(), Value::Bool(input.warp_stable));
+                obj.insert("rotateForever".into(), Value::Bool(input.rotate_forever));
+                obj.insert("autoResumeGoal".into(), Value::Bool(input.auto_resume_goal));
+            }
+            infinite_core::engine::set_options(opts)
         }
-        let ok = infinite_core::engine::set_options(opts).await.is_ok();
+        .await;
+        let ok = res.is_ok();
+        let err_msg = res.err().unwrap_or_default();
         let saved = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
+        let will_reapply = reapply.is_some_and(|m| ok && current_mode() == m);
         send_wake(
             &tx,
             &waker,
             WorkerMsg::OptionsSaved {
                 auto_rotate: saved["auto"].as_bool().unwrap_or(input.auto),
-                fast_rotate: saved["fast"].as_bool().unwrap_or(input.fast),
                 attempts: saved["attempts"].as_i64().unwrap_or(20),
                 country: saved["country"].as_str().unwrap_or("").to_string(),
                 custom: saved["custom"].as_str().unwrap_or("").to_string(),
@@ -1031,12 +1096,22 @@ pub fn spawn_save_and_reapply(
                 rotate_forever: saved["rotateForever"].as_bool().unwrap_or(input.rotate_forever),
                 auto_resume_goal: saved["autoResumeGoal"].as_bool().unwrap_or(input.auto_resume_goal),
                 burned: saved["burned"].as_u64().unwrap_or(0) as usize,
-                message: if ok { "Infinite settings saved".into() } else { "Failed saving settings".into() },
+                message: if ok {
+                    "Infinite settings saved".into()
+                } else if !err_msg.is_empty() {
+                    format!("Failed saving settings: {err_msg}")
+                } else {
+                    "Failed saving settings".into()
+                },
                 ok,
                 toggle: input.toggle,
+                generation,
+                keep_busy: will_reapply,
             },
         );
-        if let Some(mode) = reapply.filter(|m| ok && current_mode() == *m) {
+        if will_reapply && generation == action_gen()
+            && let Some(mode) = reapply
+        {
             spawn_set_mode(tx, waker, mode.into());
         }
     });
@@ -1129,6 +1204,7 @@ pub fn spawn_refresh_tokens(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
 }
 
 pub fn spawn_fetch_proxy_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>, url: String) {
+    let generation = action_gen();
     infinite_core::watch::runtime().spawn(async move {
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
@@ -1145,6 +1221,7 @@ pub fn spawn_fetch_proxy_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>,
                         ok: true,
                         appended: text,
                         message: format!("List downloaded (+{count} entries). Press Save to use it."),
+                        generation,
                     },
                 );
             }
@@ -1159,6 +1236,7 @@ pub fn spawn_fetch_proxy_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>,
                             .as_str()
                             .unwrap_or("Could not download proxy list URL.")
                             .to_string(),
+                        generation,
                     },
                 );
             }
@@ -1170,6 +1248,7 @@ pub fn spawn_fetch_proxy_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>,
                         ok: false,
                         appended: String::new(),
                         message: e,
+                        generation,
                     },
                 );
             }
@@ -1178,26 +1257,29 @@ pub fn spawn_fetch_proxy_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>,
 }
 
 pub fn spawn_use_free_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
+    let generation = action_gen();
     infinite_core::watch::runtime().spawn(async move {
-        let mut opts = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
-        if let Some(obj) = opts.as_object_mut() {
-            obj.insert("custom".into(), Value::String(String::new()));
+        let res = {
+            let _g = OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut opts = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
+            if let Some(obj) = opts.as_object_mut() {
+                obj.insert("custom".into(), Value::String(String::new()));
+            }
+            infinite_core::engine::set_options(opts)
         }
-        let ok = infinite_core::engine::set_options(opts).await.is_ok();
+        .await;
+        let ok = res.is_ok();
         let saved = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
         let active_proxy = infinite_core::engine::get_mode()
             .ok()
             .and_then(|v| v.as_str().map(|s| s == "PROXY"))
             .unwrap_or(false);
-        if ok && active_proxy {
-            let _ = infinite_core::engine::switch_mode("PROXY".into()).await;
-        }
+        let will_reapply = ok && active_proxy && generation == action_gen();
         send_wake(
             &tx,
             &waker,
             WorkerMsg::OptionsSaved {
                 auto_rotate: saved["auto"].as_bool().unwrap_or(true),
-                fast_rotate: saved["fast"].as_bool().unwrap_or(false),
                 attempts: saved["attempts"].as_i64().unwrap_or(20),
                 country: saved["country"].as_str().unwrap_or("").to_string(),
                 custom: String::new(),
@@ -1209,11 +1291,20 @@ pub fn spawn_use_free_list(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
                 rotate_forever: saved["rotateForever"].as_bool().unwrap_or(false),
                 auto_resume_goal: saved["autoResumeGoal"].as_bool().unwrap_or(false),
                 burned: saved["burned"].as_u64().unwrap_or(0) as usize,
-                message: "Cleared custom list. Proxy uses the free list.".into(),
+                message: if ok {
+                    "Cleared custom list. Proxy uses the free list.".into()
+                } else {
+                    "Failed clearing custom proxy list.".into()
+                },
                 ok,
                 toggle: false,
+                generation,
+                keep_busy: will_reapply,
             },
         );
+        if will_reapply {
+            spawn_set_mode(tx, waker, "PROXY".into());
+        }
     });
 }
 
@@ -1270,24 +1361,28 @@ pub fn spawn_providers_save(
 }
 
 pub fn spawn_restore_defaults(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
+    let generation = action_gen();
     infinite_core::watch::runtime().spawn(async move {
-        let mut opts = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
-        if let Some(obj) = opts.as_object_mut() {
-            obj.insert("auto".into(), Value::Bool(true));
-            obj.insert("fast".into(), Value::Bool(false));
-            obj.insert("rotateForever".into(), Value::Bool(false));
-            obj.insert("autoResumeGoal".into(), Value::Bool(false));
-            obj.insert("country".into(), Value::String(String::new()));
-            obj.insert("custom".into(), Value::String(String::new()));
+        let res = {
+            let _g = OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut opts = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
+            if let Some(obj) = opts.as_object_mut() {
+                obj.insert("auto".into(), Value::Bool(true));
+                obj.insert("rotateForever".into(), Value::Bool(false));
+                obj.insert("autoResumeGoal".into(), Value::Bool(false));
+                obj.insert("country".into(), Value::String(String::new()));
+                obj.insert("custom".into(), Value::String(String::new()));
+            }
+            infinite_core::engine::set_options(opts)
         }
-        let ok = infinite_core::engine::set_options(opts).await.is_ok();
+        .await;
+        let ok = res.is_ok();
         let saved = infinite_core::engine::get_options().unwrap_or_else(|_| json!({}));
         send_wake(
             &tx,
             &waker,
             WorkerMsg::OptionsSaved {
                 auto_rotate: saved["auto"].as_bool().unwrap_or(true),
-                fast_rotate: saved["fast"].as_bool().unwrap_or(false),
                 attempts: saved["attempts"].as_i64().unwrap_or(20),
                 country: saved["country"].as_str().unwrap_or("").to_string(),
                 custom: saved["custom"].as_str().unwrap_or("").to_string(),
@@ -1299,16 +1394,24 @@ pub fn spawn_restore_defaults(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>)
                 rotate_forever: saved["rotateForever"].as_bool().unwrap_or(false),
                 auto_resume_goal: saved["autoResumeGoal"].as_bool().unwrap_or(false),
                 burned: saved["burned"].as_u64().unwrap_or(0) as usize,
-                message: "Defaults restored: free proxy list, Auto-rotate on, theme colors.".into(),
+                message: if ok {
+                    "Defaults restored: free proxy list, Auto-rotate on, theme colors.".into()
+                } else {
+                    "Failed restoring defaults.".into()
+                },
                 ok,
                 toggle: false,
+                generation,
+                keep_busy: false,
             },
         );
     });
 }
 
 pub fn spawn_dictate(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
-    std::thread::Builder::new()
+    let tx_err = tx.clone();
+    let waker_err = waker.clone();
+    if let Err(e) = std::thread::Builder::new()
         .name("infinite-dictate".into())
         .spawn(move || {
             let (ok, message) = match infinite_core::dictate::voice_typing() {
@@ -1320,7 +1423,16 @@ pub fn spawn_dictate(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
             };
             send_wake(&tx, &waker, WorkerMsg::DictateResult { ok, message });
         })
-        .ok();
+    {
+        send_wake(
+            &tx_err,
+            &waker_err,
+            WorkerMsg::DictateResult {
+                ok: false,
+                message: format!("Could not start dictation: {e}"),
+            },
+        );
+    }
 }
 
 #[cfg(test)]

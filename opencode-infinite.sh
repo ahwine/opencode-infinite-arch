@@ -5,6 +5,8 @@
 VERSION="linux-0.4.9"
 REPO="https://gitlab.com/jekooo/opencode-infinite"
 REPO_RAW="https://gitlab.com/jekooo/opencode-infinite/-/raw/main"
+# Pinned SHA-256 of https://opencode.ai/install; the fallback installer is never run from an unpinned download.
+OC_INSTALLER_SHA256="46db1938207f40fa82c49e5c3ea55e774e3fc684eda4f0567a3e8b4ee036397b"
 
 STATE_DIR="${OCI_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite}"
 CONF="$STATE_DIR/config.env"
@@ -13,11 +15,20 @@ APP_DIR="$STATE_DIR/app"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
 BIN_DIR="$HOME/.local/bin"
 LIMIT_FLAG="$STATE_DIR/limit.flag"
-OC_PIDS="$STATE_DIR/oc.pids"  # v0.3.3: PIDs of the opencode this launcher started, the only ones stop_opencode may kill
+OC_PIDS="$STATE_DIR/oc.pids.$$"  # per launcher: only the opencode this window started, one pid file per instance so windows never overwrite each other
+CLOSE_REQ="$STATE_DIR/close.$$"  # another window asks this launcher to stop its OpenCode
 ROT_LOG="$STATE_DIR/rotations.log"
 ASK_FLAG="$STATE_DIR/ask.flag"; ASK_LAST="$STATE_DIR/ask.last"  # v0.3.3: rate limit asks before rotating, at most once per 10 minutes
 PATTERNS="$STATE_DIR/patterns.conf"
-SELF="$(readlink -f "$0")"
+# SELF is the launcher file itself. BASH_SOURCE[0] is empty when the script comes from a pipe, and $0 is then /bin/bash.
+if [ -n "${BASH_SOURCE[0]:-}" ]; then SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"; else SELF=""; fi
+# self_ok: SELF is a real launcher file, not an interactive shell or a binary hit by readlink $0
+self_ok(){
+  case $SELF in ''|*/dev/fd/*|*/proc/*/fd/*|/dev/stdin) return 1;; esac
+  [ -f "$SELF" ] && [ -r "$SELF" ] &&
+    [ "$(sed -n '1p' "$SELF" 2>/dev/null)" = '#!/usr/bin/env bash' ] &&
+    grep -q '^# OpenCode Infinite for Linux:' "$SELF" 2>/dev/null
+}
 ARGS=("$@")
 # v0.3.3: three lists. rotate = usage limit and the like (rotates by itself), ask = rate limit (asks first), noop = never rotates (compaction, context, model).
 # "Failed to drain Session" (a compaction error) no longer rotates. patterns.conf (rotate= / ask= / noop=, regex alternatives joined by |) overrides these
@@ -99,22 +110,27 @@ done
 cfg_get(){ if grep -q "^$1=" "$CONF" 2>/dev/null; then sed -n "s/^$1=//p" "$CONF" | tail -n1; else printf '%s' "$2"; fi; }
 # The .bat and the .exe read config.json from the same folder: a change made here goes there too.
 cfg_set(){
+  local typ=text i
+  for i in "${!SK[@]}"; do [ "${SK[i]}" = "$1" ] && { typ=${ST[i]}; break; }; done
   touch "$CONF"; { grep -v "^$1=" "$CONF"; printf '%s=%s\n' "$1" "$2"; } > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
   [ -f "$STATE_DIR/config.json" ] && command -v python3 >/dev/null 2>&1 &&
     python3 -I -c 'import json,os,sys
-p,k,v=sys.argv[1:4]
+p,k,v,t=sys.argv[1:5]
 j=json.load(open(p,encoding="utf-8"))
 s=j["settings"] if isinstance(j.get("settings"),dict) else j
-s[k]=int(v) if v.lstrip("-").isdigit() else v
+s[k]=int(v) if t in ("num","bool") and v.isdigit() else v
 open(p+".tmp","w",encoding="utf-8").write(json.dumps(j,indent=2,ensure_ascii=False)+"\n")
-os.replace(p+".tmp",p)' "$STATE_DIR/config.json" "$1" "$2" 2>/dev/null
+os.replace(p+".tmp",p)' "$STATE_DIR/config.json" "$1" "$2" "$typ" 2>/dev/null
   return 0
 }
 load_cfg(){
   local i k v
   for i in "${!SK[@]}"; do
     k=${SK[i]}; v=$(cfg_get "$k" "${SD[i]}")
-    if [ "${ST[i]}" = num ] || [ "${ST[i]}" = bool ]; then [[ "$v" =~ ^[0-9]+$ ]] || v=${SD[i]}; fi
+    if ! valid_val "$i" "$v"; then
+      log "config: invalid value for $k, default used"
+      v=${SD[i]}
+    fi
     printf -v "$k" '%s' "$v"
   done
   OC_REAL=$(cfg_get OC_REAL ""); OC_LINK=$(cfg_get OC_LINK ""); SETUP_DONE=$(cfg_get SETUP_DONE 0)
@@ -124,7 +140,7 @@ load_cfg(){
   EGRESS=$OC_EGRESS_DEFAULT; [ "$EGRESS" = ASK ] && EGRESS=NONE
   # keys renamed in 0.3.0: an older config.env keeps its values
   ROTATE_TRIES_MAX=$(cfg_get ROTATE_TRIES_MAX "$(cfg_get ROTATE_TRIES "$ROTATE_TRIES_MAX")")
-  [[ $ROTATE_TRIES_MAX =~ ^[0-9]+$ ]] || ROTATE_TRIES_MAX=4
+  { [[ $ROTATE_TRIES_MAX =~ ^[0-9]+$ ]] && [ "$ROTATE_TRIES_MAX" -ge 1 ] && [ "$ROTATE_TRIES_MAX" -le 20 ]; } || ROTATE_TRIES_MAX=4
   OCUI_THEME=$(cfg_get OCUI_THEME "$(cfg_get THEME "$OCUI_THEME")")
   load_patterns
   load_themes
@@ -162,7 +178,9 @@ load_lang(){
   local f="$STATE_DIR/langs/$code.json" k v
   if [ ! -s "$f" ]; then
     mkdir -p "$STATE_DIR/langs"
-    curl -fsSL -m 20 "$REPO_RAW/langs/$code.json" -o "$f.tmp" 2>/dev/null && [ "$(stat -c%s "$f.tmp")" -gt 1000 ] && mv "$f.tmp" "$f"
+    curl -fsSL -m 20 "$REPO_RAW/langs/$code.json" -o "$f.tmp" 2>/dev/null &&
+      [ -s "$f.tmp" ] && [ "$(stat -c%s "$f.tmp" 2>/dev/null || echo 0)" -gt 1000 ] &&
+      mv "$f.tmp" "$f"
     rm -f "$f.tmp"
   fi
   [ -s "$f" ] || return 0
@@ -566,16 +584,29 @@ port_wait(){ local i; for ((i = 0; i < $3; i++)); do if port_open "$1"; then [ "
 tor_start(){
   command -v tor >/dev/null || { log 'tor missing'; return 1; }
   command -v privoxy >/dev/null || { log 'privoxy missing'; return 1; }
+  local i desired conf
+  local -a old=()
   if ! tor_running; then
     : > "$STATE_DIR/tor.log"  # a log left by an earlier run would end the wait below at once
     tor --SocksPort "127.0.0.1:$TOR_SOCKS_PORT" --DataDirectory "$STATE_DIR/tor" --Log "notice file $STATE_DIR/tor.log" >/dev/null 2>&1 &
     echo $! > "$STATE_DIR/tor.pid"
-    local i; for i in $(seq 1 "$TOR_BOOTSTRAP_WAIT"); do grep -q 'Bootstrapped 100%' "$STATE_DIR/tor.log" 2>/dev/null && break; sleep 1; done
+    for ((i = 0; i < TOR_BOOTSTRAP_WAIT; i++)); do grep -q 'Bootstrapped 100%' "$STATE_DIR/tor.log" 2>/dev/null && break; sleep 1; done
   fi
-  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$TOR_HTTP_PORT" "$TOR_SOCKS_PORT" > "$STATE_DIR/privoxy.conf"
-  if ! port_open "$TOR_HTTP_PORT"; then
-    privoxy --no-daemon "$STATE_DIR/privoxy.conf" >/dev/null 2>&1 &
-    echo $! > "$STATE_DIR/privoxy.pid"; port_wait "$TOR_HTTP_PORT" up 10  # v0.3.3: poll, no fixed sleep
+  desired=$(printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .' "$TOR_HTTP_PORT" "$TOR_SOCKS_PORT")
+  conf=$(cat "$STATE_DIR/privoxy.conf" 2>/dev/null)
+  mapfile -t old < <(privoxy_pids)
+  if [ "${#old[@]}" -eq 1 ] && [ "$conf" = "$desired" ] && port_open "$TOR_HTTP_PORT"; then
+    printf '%s\n' "${old[0]}" > "$STATE_DIR/privoxy.pid"  # reuse the one live bridge that serves this config
+  else
+    # A changed port or SOCKS target must not leave the old bridge behind with its pid overwritten.
+    [ "${#old[@]}" -gt 0 ] && privoxy_stop
+    rm -f "$STATE_DIR/privoxy.pid"
+    if [ "${#old[@]}" -gt 0 ]; then port_wait "$TOR_HTTP_PORT" down 2 || true; fi
+    if ! port_open "$TOR_HTTP_PORT"; then
+      printf '%s\n' "$desired" > "$STATE_DIR/privoxy.conf"
+      privoxy --no-daemon "$STATE_DIR/privoxy.conf" >/dev/null 2>&1 &
+      echo $! > "$STATE_DIR/privoxy.pid"; port_wait "$TOR_HTTP_PORT" up 10  # v0.3.3: poll, no fixed sleep
+    fi
   fi
   # a port that is open is not enough: the bridge on it must route through Tor. The check endpoint is sometimes
   # blocked while Tor itself works, so an actual trace through the bridge is the fallback, not the only test.
@@ -585,11 +616,25 @@ tor_start(){
   log "tor bridge on $TOR_HTTP_PORT does not route through tor (port busy or tor not ready)"
   return 1
 }
+pid_cmdline_has(){ local c; c=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1; case $c in *"$2"*) return 0;; esac; return 1; }
+privoxy_pids(){ # live privoxy processes started with this launcher's config file
+  local x
+  for x in /proc/[0-9]*; do
+    x=${x#/proc/}; [[ $x =~ ^[0-9]+$ ]] || continue
+    [ "$x" = "$$" ] && continue
+    pid_cmdline_has "$x" "privoxy" && pid_cmdline_has "$x" "$STATE_DIR/privoxy.conf" && printf '%s\n' "$x"
+  done
+}
+privoxy_stop(){
+  local x; local -a pids=()
+  mapfile -t pids < <(privoxy_pids)
+  for x in "${pids[@]}"; do kill "$x" 2>/dev/null; done
+  rm -f "$STATE_DIR/privoxy.pid"
+}
 tor_stop(){
   local tp; tp=$(cat "$STATE_DIR/tor.pid" 2>/dev/null)
-  # v2.60: kill only while that PID is still our tor (a reused PID must not be killed)
-  if [ -n "$tp" ] && tr '\0' ' ' < "/proc/$tp/cmdline" 2>/dev/null | grep -q "DataDirectory $STATE_DIR/tor"; then kill "$tp" 2>/dev/null; fi
-  pkill -f "DataDirectory $STATE_DIR/tor" 2>/dev/null
+  # v2.60: kill only while that PID is still our tor (a reused PID must not be killed); no broad pkill
+  if [[ $tp =~ ^[0-9]+$ ]] && pid_cmdline_has "$tp" "--DataDirectory $STATE_DIR/tor"; then kill "$tp" 2>/dev/null; fi
   rm -f "$STATE_DIR/tor.pid"
 }
 tor_check(){ # prints the Tor exit IP when the circuit works
@@ -607,7 +652,7 @@ tor_rotate(){ tor_stop; port_wait "$TOR_SOCKS_PORT" down 5; tor_start && tor_che
 
 # ---------------------------------------------------------------- egress: PROXY list
 proxy_pick(){ # the list is a URL or a local file, any format: every ip:port in it is a candidate
-  local raw list p code tries=0 remaining deadline=$((SECONDS + 60))
+  local raw list p code tries=0
   if [ -f "$PROXY_LIST_URL" ]; then
     raw=$(head -c 1048576 "$PROXY_LIST_URL")
   else
@@ -618,13 +663,9 @@ proxy_pick(){ # the list is a URL or a local file, any format: every ip:port in 
   [ -n "$list" ] || { log 'proxy list empty'; return 1; }
   while IFS= read -r p; do
     tries=$(( tries + 1 )); [ "$tries" -gt "$PROXY_TRY_MAX" ] && break
-    remaining=$((deadline - SECONDS)); [ "$remaining" -gt 0 ] || break
-    [ "$remaining" -gt "$PROXY_PROBE_TIMEOUT" ] && remaining=$PROXY_PROBE_TIMEOUT
-    curl -s -m "$remaining" -x "http://$p" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^ip=' || continue
+    curl -s -m "$PROXY_PROBE_TIMEOUT" -x "http://$p" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^ip=' || continue
     if [ "$PROXY_API_CHECK" = 1 ]; then
-      remaining=$((deadline - SECONDS)); [ "$remaining" -gt 0 ] || break
-      [ "$remaining" -gt "$PROXY_PROBE_TIMEOUT" ] && remaining=$PROXY_PROBE_TIMEOUT
-      code=$(curl -s -o /dev/null -w '%{http_code}' -m "$remaining" -x "http://$p" "$PROXY_API_CHECK_URL") || continue
+      code=$(curl -s -o /dev/null -w '%{http_code}' -m "$PROXY_PROBE_TIMEOUT" -x "http://$p" "$PROXY_API_CHECK_URL") || continue
       case "$code" in 2*|3*|401|403|404) ;; *) continue;; esac
     fi
     PROXY_URL="http://$p"; return 0
@@ -756,11 +797,11 @@ hunt_new(){
     if ! gateway_ok; then say warn '  route answers the trace but fails TLS to the gateway, rotating'; rot_log tls_broken; sleep "$interval"; continue; fi
     printf '%s' $(( $(date +%s%3N) - r0 )) > "$STATE_DIR/method_$EGRESS.ms"  # route time for Auto's pick
     say ok "  exit IP $ip (country $gl)"
-    # v0.3.3: the same IP (same /64 on IPv6) is no rotation: retry after ROTATE_COOLDOWN, give up after ROTATE_TRIES_MAX in a row
+    # v0.3.3: the same IP (same /64 on IPv6) is no rotation: retry after the mode's interval, give up after its try count
     if same_ip "$ip" "$seen"; then
-      same=$(( same + 1 )); say warn "  same IP as before ($same of $ROTATE_TRIES_MAX), trying again"; rot_log same_ip
-      if [ "$same" -ge "$ROTATE_TRIES_MAX" ]; then say err 'the rotation keeps returning the same IP.'; return 1; fi
-      sleep "$ROTATE_COOLDOWN"; continue
+      same=$(( same + 1 )); say warn "  same IP as before ($same of $tries), trying again"; rot_log same_ip
+      if [ "$same" -ge "$tries" ]; then say err 'the rotation keeps returning the same IP.'; return 1; fi
+      sleep "$interval"; continue
     fi
     same=0; seen=$ip
     if ! target_match "$ip" "$gl"; then rot_log "target_mismatch country=$gl"; sleep "$interval"; continue; fi
@@ -839,26 +880,67 @@ crash_retry(){ # $1 = exit code. 0 = retry on the same egress, 1 = more than 2 c
 oc_runner(){ # the command line that runs the real OpenCode (node for the npm build)
   case $OC_REAL in *.js|*.mjs|*.cjs) RUNNER=(node "$OC_REAL");; *) RUNNER=("$OC_REAL");; esac
 }
-# v0.3.3: only the PIDs this launcher started (OC_PIDS, written by run_session) are stopped, never every opencode of the machine.
-# The cmdline check keeps a reused PID safe. A desktop app line is "pid starttime" (app_run).
-stop_opencode(){
-  local p st now sig rows
-  [ -s "$OC_PIDS" ] || return 0
-  mapfile -t rows < "$OC_PIDS"  # read once: run_session empties the file as soon as the app exits, the KILL pass still needs it
+# kill_pid_verified <pid> <start> <cmdline-substring> <signal>: only a live process with the recorded start time and expected command line
+kill_pid_verified(){
+  local now
+  [[ $1 =~ ^[0-9]+$ ]] || return 1
+  [ -n "$3" ] || return 1
+  now=$(pid_start "$1" 2>/dev/null) || return 1
+  [ "$now" = "$2" ] || return 1
+  pid_cmdline_has "$1" "$3" || return 1
+  kill -"$4" "$1" 2>/dev/null
+}
+proc_group(){ local s; read -r s 2>/dev/null < "/proc/$1/stat" || return 1; s=${s##*) }; local -a f; read -ra f <<< "$s"; printf '%s' "${f[2]}"; }
+# A process group id is not signalled blindly: if the recorded leader exists with another start time the id was reused.
+# Otherwise every member is checked against the expected command line before it receives the signal.
+stop_group_verified(){
+  local pg=$1 st=$2 exp=$3 sig=$4 x now g
+  [[ $pg =~ ^[0-9]+$ ]] && [ -n "$exp" ] || return 0
+  now=$(pid_start "$pg" 2>/dev/null)
+  if [ -n "$now" ]; then
+    # The recorded leader with the same start time is ours: the whole group is ours too.
+    [ "$now" = "$st" ] || return 0
+    kill -"$sig" -- "-$pg" 2>/dev/null
+    return 0
+  fi
+  # Leader gone: a group number can be recycled, so every member must prove it is ours by command line.
+  for x in /proc/[0-9]*; do
+    x=${x#/proc/}; [[ $x =~ ^[0-9]+$ ]] || continue
+    [ "$x" = "$$" ] && continue
+    g=$(proc_group "$x") || continue
+    [ "$g" = "$pg" ] || continue
+    pid_cmdline_has "$x" "$exp" || continue
+    kill -"$sig" "$x" 2>/dev/null
+  done
+}
+# stop_pid_entries <pid file>: TERM then KILL only entries of that file whose process still matches OC_REAL (or the desktop app)
+stop_pid_entries(){
+  local file=$1 row p st kind expected sig rows
+  [ -s "$file" ] || return 0
+  mapfile -t rows < "$file"
   for sig in TERM KILL; do
-    while read -r p st; do
-      [[ $p =~ ^[0-9]+$ ]] || continue
-      if [ -n "$st" ]; then
-        # desktop app, leader of its own group (setsid). Alive with another start time = reused PID, left alone.
-        # Leader gone: a group number is not reused while members live, so -p reaches only what is left of ours
-        now=$(pid_start "$p"); { [ -z "$now" ] || [ "$now" = "$st" ]; } && kill -"$sig" -- "-$p" 2>/dev/null
-      else
-        grep -qaF "$OC_REAL" "/proc/$p/cmdline" 2>/dev/null && kill -"$sig" "$p" 2>/dev/null
+    for row in "${rows[@]}"; do
+      read -r p st kind <<< "$row"
+      [[ $p =~ ^[0-9]+$ && $st =~ ^[0-9]+$ ]] || continue
+      if [ "$kind" = app ]; then
+        expected=${APP_EXE:-}; [ -n "$expected" ] || expected=$(app_find 2>/dev/null || true)
+        [ -n "$expected" ] && stop_group_verified "$p" "$st" "$expected" "$sig"
+      elif [ -n "${OC_REAL:-}" ]; then
+        kill_pid_verified "$p" "$st" "$OC_REAL" "$sig"
       fi
-    done < <(printf '%s\n' "${rows[@]}")
+    done
     [ "$sig" = TERM ] && sleep 1
   done
-  : > "$OC_PIDS"; return 0
+  return 0
+}
+# v0.3.3: only the PIDs this launcher started (OC_PIDS, written by run_session) are stopped, never every opencode of the machine.
+# The start time and cmdline checks keep a reused PID safe and keep one window out of another window's OpenCode.
+stop_opencode(){
+  local f="$OC_PIDS"
+  [ -s "$f" ] || return 0
+  stop_pid_entries "$f"
+  : > "$OC_PIDS"
+  return 0
 }
 pid_start(){ local s f; read -r s 2>/dev/null < "/proc/$1/stat" || return 1; read -ra f <<< "${s##*) }"; printf '%s' "${f[19]}"; } # field 22, after "pid (comm) "
 # ---------------------------------------------------------------- desktop mode
@@ -877,7 +959,8 @@ app_run(){
   mv -f "$out" "$out.1" 2>/dev/null
   # setsid does not fork here (a job of a non-interactive bash is no group leader), so $! is the app and its group id
   ( cd "$1" && exec setsid "$2" ) </dev/null >"$out" 2>&1 & pid=$!
-  printf '%s %s\n' "$pid" "$(pid_start "$pid")" > "$OC_PIDS"
+  local pst; pst=$(pid_start "$pid" 2>/dev/null) || pst=0
+  printf '%s %s app\n' "$pid" "$pst" > "$OC_PIDS"
   log "desktop: started pid $pid: $2 proxy=$(printf '%s' "${PROXY_URL:-direct}" | sed -E 's|//[^/@ ]*@|//***@|')"
   say ok "$(tx 'The OpenCode desktop app is running. Close it to come back here.')"
   wait "$pid"
@@ -891,7 +974,7 @@ line_class(){
 }
 # limit_hit <new log text>: 0 = rotate now, 2 = ask the user first (not asked in the last 10 minutes), 1 = nothing. Every classified line is logged
 limit_hit(){
-  local l c act ask=1 now; now=$(date +%s)
+  local l c act ask=1 now last ts; now=$(date +%s)
   while IFS= read -r l; do
     # an old limit line from an earlier run stays in the shared log: skip lines stamped before this start
     ts=$(printf '%s' "$l" | sed -nE 's/.*timestamp=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}).*/\1/p')
@@ -900,11 +983,12 @@ limit_hit(){
     act=ignore
     case $c in
       rotate) act=rotate;;
-      ask) if [ $(( now - $(cat "$ASK_LAST" 2>/dev/null || echo 0) )) -ge 600 ]; then act=ask; ask=0; else act=ignore-cooldown; fi;;
+      ask) last=$(cat "$ASK_LAST" 2>/dev/null); [[ $last =~ ^[0-9]+$ ]] || last=0
+           if [ $(( now - last )) -ge 600 ]; then act=ask; ask=0; else act=ignore-cooldown; fi;;
     esac
     log "watch: category=$c action=$act line=${l:0:160}"
     [ "$act" = rotate ] && return 0
-  done < <(printf '%s\n' "$1" | grep -Ei 'level=ERROR')
+  done < <(printf '%s\n' "$1" | grep -Ei "level=ERROR|(${PAT_TLS:-$PAT_TLS_DEF})")
   [ "$ask" = 0 ] && return 2
   return 1
 }
@@ -968,16 +1052,58 @@ resume_run(){ # sends RESUME_MSG to the chat, bounded by RESUME_TIMEOUT. 2 = the
 }
 # ---- one running OpenCode per launcher window: OC_OTHER_WINDOW decides when another one is already open
 LOCK="$STATE_DIR/session.lock"  # "pid starttime" of the launcher that runs OpenCode now
-other_open(){ # 0 = another live launcher holds the lock
+lock_holder(){ # prints "pid start" when another live launcher holds the lock
   local p st
   [ -s "$LOCK" ] || return 1
-  read -r p st < "$LOCK"
+  read -r p st < "$LOCK" || return 1
   [[ $p =~ ^[0-9]+$ ]] && [ "$p" != "$$" ] || return 1
   kill -0 "$p" 2>/dev/null || return 1
-  [ -z "$st" ] || [ "$(pid_start "$p")" = "$st" ]
+  [ -z "$st" ] || [ "$(pid_start "$p" 2>/dev/null)" = "$st" ] || return 1
+  printf '%s %s\n' "$p" "$st"
 }
+other_open(){ [ -n "$(lock_holder 2>/dev/null)" ]; }
 lock_take(){ printf '%s %s\n' "$$" "$(pid_start $$)" > "$LOCK"; }
 lock_free(){ local p; [ -s "$LOCK" ] && read -r p _ < "$LOCK" && [ "$p" = "$$" ] && rm -f "$LOCK"; return 0; }
+LAUNCHERS="$STATE_DIR/launchers"  # one "pid starttime" file per live launcher window: daemon shutdown needs the count
+launcher_register(){
+  mkdir -p "$LAUNCHERS" 2>/dev/null && printf '%s %s\n' "$$" "$(pid_start $$ 2>/dev/null)" > "$LAUNCHERS/$$" 2>/dev/null
+  return 0
+}
+launcher_unregister(){ rm -f "$LAUNCHERS/$$" 2>/dev/null; return 0; }
+other_launcher_live(){ # 0 = another live launcher window is registered
+  local f pid st now
+  [ -d "$LAUNCHERS" ] || return 1
+  for f in "$LAUNCHERS"/*; do
+    [ -f "$f" ] || continue
+    read -r pid st < "$f" 2>/dev/null || continue
+    [[ $pid =~ ^[0-9]+$ ]] || { rm -f "$f" 2>/dev/null; continue; }
+    [ "$pid" = "$$" ] && continue
+    if ! kill -0 "$pid" 2>/dev/null; then rm -f "$f" 2>/dev/null; continue; fi
+    if [ -n "$st" ]; then
+      now=$(pid_start "$pid" 2>/dev/null)
+      [ "$now" = "$st" ] || { rm -f "$f" 2>/dev/null; continue; }
+    fi
+    return 0
+  done
+  return 1
+}
+close_other_window(){ # ask the lock holder to stop its OpenCode, stop its recorded child if it is already running, wait for the lock
+  local p st lp lst i file marker
+  read -r p st < <(lock_holder) || return 0
+  marker="$STATE_DIR/close.$p"
+  : > "$marker"
+  for i in $(seq 1 25); do
+    if [ ! -s "$LOCK" ]; then rm -f "$marker"; return 0; fi
+    read -r lp lst < "$LOCK" || { rm -f "$marker"; return 0; }
+    if [ "$lp" != "$p" ] || { [ -n "$st" ] && [ "$(pid_start "$p" 2>/dev/null)" != "$st" ]; }; then rm -f "$marker"; return 0; fi
+    kill -0 "$p" 2>/dev/null || { rm -f "$marker"; return 0; }
+    file="$STATE_DIR/oc.pids.$p"
+    [ -s "$file" ] && stop_pid_entries "$file"
+    sleep 0.2
+  done
+  rm -f "$marker"
+  return 1
+}
 # ---- setup/update in progress: whoever mutates the install (npm i -g, pkg_install, self-update)
 # holds SETUP_LOCK (flock) for the duration, and a launch refuses to start against a half-swapped
 # binary. Kernel-held, so a crashed installer never leaves a stale guard behind; without flock
@@ -1006,7 +1132,9 @@ other_window_check(){ # 0 = go on, 1 = stop. Auto never asks: ASK opens anyway
     SEL=0; menu 'OpenCode Infinite'
     case $MRES in 0) choice=CLOSE;; 1) choice=OPEN;; *) return 1;; esac
   fi
-  if [ "$choice" = CLOSE ]; then log 'other window: its OpenCode was closed (OC_OTHER_WINDOW=CLOSE)'; stop_opencode
+  if [ "$choice" = CLOSE ]; then
+    if ! close_other_window; then log 'other window: close failed'; say err 'could not close the OpenCode in the other window.'; return 1; fi
+    log 'other window: its OpenCode was closed (OC_OTHER_WINDOW=CLOSE)'
   else log 'other window: opened anyway'; fi
   return 0
 }
@@ -1023,6 +1151,7 @@ run_session_inner(){ # run_session_inner <folder> [opencode args...]
   printf '%s' "$folder" > "$STATE_DIR/last_folder"  # Auto opens this folder next time
   [ -x "$OC_REAL" ] || { say err 'opencode is not set up. Run "Connect with opencode" first.'; return 1; }
   setup_busy && { say err 'a setup or update is running. Let it finish, then start OpenCode.'; return 1; }
+  if [ -e "$CLOSE_REQ" ]; then rm -f "$CLOSE_REQ"; log 'closed by another launcher window'; return 1; fi
   APP_EXE=""  # set = desktop mode for this session; the CLI is still needed for the probe
   if [ "$OC_MODE_DEFAULT" = DESKTOP ] && ! APP_EXE=$(app_find); then
     log "desktop app not found (OC_APP=${OC_APP:-empty}, /opt/OpenCode, PATH)"
@@ -1034,6 +1163,7 @@ run_session_inner(){ # run_session_inner <folder> [opencode args...]
   fi
   oc_runner
   while :; do
+    if [ -e "$CLOSE_REQ" ]; then rm -f "$CLOSE_REQ"; log 'closed by another launcher window'; return 1; fi
     rm -f "$LIMIT_FLAG"
     token_guard
     export_proxy
@@ -1043,9 +1173,10 @@ run_session_inner(){ # run_session_inner <folder> [opencode args...]
     if [ "$WATCH" = 1 ]; then watch_log "$start" & wpid=$!; WPID=$wpid; fi
     if [ -n "$APP_EXE" ]; then app_run "$folder" "$APP_EXE"; rc=$?
     # v0.3.3: exec keeps the PID, saved so stop_opencode kills only this one
-    else ( cd "$folder" && echo $BASHPID > "$OC_PIDS" && exec "${RUNNER[@]}" ${cont:+-c} "$@" ); rc=$?; fi
+    else ( cd "$folder" || exit 1; pst=$(pid_start "$BASHPID" 2>/dev/null) || pst=0; printf '%s %s\n' "$BASHPID" "$pst" > "$OC_PIDS"; exec "${RUNNER[@]}" ${cont:+-c} "$@" ); rc=$?; fi
     : > "$OC_PIDS"
     [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; WPID=
+    if [ -e "$CLOSE_REQ" ]; then rm -f "$CLOSE_REQ"; log 'closed by another launcher window'; return 1; fi
     [ -f "$STATE_DIR/watch.stopped" ] && { say warn 'Watcher stopped: 5 rotations in 30 minutes. Not rotating again by itself; use New IP from the menu.'; rm -f "$STATE_DIR/watch.stopped"; }
     log "opencode exited rc=$rc"
     if [ -f "$ASK_FLAG" ]; then  # v0.3.3: rate limit. Yes = the limit path below; no = the same chat reopens on the same IP
@@ -1089,7 +1220,7 @@ after_close(){ # ask: R = new IP and resume the chat, M = menu, Q = quit. The ke
 PATH_LINE='export PATH="$HOME/.local/bin:$PATH"  # opencode-infinite'
 ensure_path(){
   case ":$PATH:" in *":$BIN_DIR:"*) return;; esac
-  grep -q 'opencode-infinite' "$HOME/.bashrc" 2>/dev/null || printf '%s\n' "$PATH_LINE" >> "$HOME/.bashrc"
+  grep -Fqx "$PATH_LINE" "$HOME/.bashrc" 2>/dev/null || printf '%s\n' "$PATH_LINE" >> "$HOME/.bashrc"
 }
 fix_old_shim(){ # v2.52 and older replaced $BIN_DIR/opencode with a launcher shim: put the real command back. A real command is never touched
   local p="$BIN_DIR/opencode"
@@ -1101,8 +1232,9 @@ fix_old_shim(){ # v2.52 and older replaced $BIN_DIR/opencode with a launcher shi
   if find_real_opencode; then cfg_set OC_REAL "$OC_REAL"; cfg_set OC_LINK "$OC_LINK"; fi
 }
 write_shims(){ # the commands. opencode itself is never written: it stays the real one
+  self_ok || { say err 'run the script from a file, not from a pipe or process substitution'; return 1; }
   mkdir -p "$BIN_DIR" "$APP_DIR"
-  cp "$SELF" "$APP_DIR/opencode-infinite.sh"
+  cp "$SELF" "$APP_DIR/opencode-infinite.sh" || return 1
   oc_runner
   fix_old_shim
   write_bin_cmds
@@ -1113,7 +1245,7 @@ write_bin_cmds(){
   printf '#!/usr/bin/env bash\nexec bash "%s" "$@"\n' "$app" > "$BIN_DIR/opencodeinf"
   printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$(printf '%q ' "${RUNNER[@]}")" > "$BIN_DIR/opencodeoc"
   for p in warp tor proxy; do
-    printf '#!/usr/bin/env bash\nexec bash "%s" --preset %s --here --same-ip --quiet -- "$@"\n' "$app" "$p" > "$BIN_DIR/opencode-$p"
+    printf '#!/usr/bin/env bash\nexec bash "%s" --preset %s --quiet -- "$@"\n' "$app" "$p" > "$BIN_DIR/opencode-$p"
   done
   chmod +x "$BIN_DIR/opencodeinf" "$BIN_DIR/opencodeoc" "$BIN_DIR/opencode-warp" "$BIN_DIR/opencode-tor" "$BIN_DIR/opencode-proxy"
 }
@@ -1165,15 +1297,23 @@ pkg_install(){
   esac >>"$INSTALL_LOG" 2>&1
 }
 warp_repo(){ # Cloudflare's own repo for apt and dnf; pacman has none, the client is in the AUR
-  local code
+  local code tmp="$STATE_DIR/cloudflare-repo.tmp"
   case $(pkg_mgr) in
     apt) code=$(. /etc/os-release; printf '%s' "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")
          [ -n "$code" ] || return 1
          pkg_install ca-certificates gnupg || return 1
-         curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | with_tty "${SUDO[@]}" gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || return 1
+         curl -fsSL -m 30 https://pkg.cloudflareclient.com/pubkey.gpg -o "$tmp" || { rm -f "$tmp"; say err 'could not download the Cloudflare WARP signing key.'; return 1; }
+         if [ ! -s "$tmp" ] || ! with_tty "${SUDO[@]}" gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg < "$tmp"; then
+           rm -f "$tmp"; say err 'the Cloudflare WARP signing key could not be installed.'; return 1
+         fi
+         rm -f "$tmp"
          printf 'deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' "$code" \
            | with_tty "${SUDO[@]}" tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null;;
-    dnf) curl -fsSL https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo | with_tty "${SUDO[@]}" tee /etc/yum.repos.d/cloudflare-warp.repo >/dev/null;;
+    dnf) curl -fsSL -m 30 https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo -o "$tmp" || { rm -f "$tmp"; say err 'could not download the Cloudflare WARP repository file.'; return 1; }
+         if [ ! -s "$tmp" ] || ! with_tty "${SUDO[@]}" tee /etc/yum.repos.d/cloudflare-warp.repo < "$tmp" >/dev/null; then
+           rm -f "$tmp"; say err 'the Cloudflare WARP repository file could not be installed.'; return 1
+         fi
+         rm -f "$tmp";;
     *) return 1;;
   esac
 }
@@ -1183,7 +1323,7 @@ install_warp(){ # the client, and its service where systemd runs
   return 0
 }
 apply_setup(){ # shims, saved paths and PATH, the same whether the menu or the automatic start ran it
-  write_shims
+  write_shims || return 1
   cfg_set OC_REAL "$OC_REAL"; cfg_set OC_LINK "$OC_LINK"; cfg_set SETUP_DONE 1
   SETUP_DONE=1
   ensure_path
@@ -1193,12 +1333,19 @@ install_opencode(){ # npm into ~/.local first, then the official installer; neit
   # `opencode-ai` is the frozen v1 package. The current CLI is `@opencode/cli`; installing the old one makes a fresh
   # Linux machine run a v1 binary against a v2 database. The official installer is the fallback.
   setup_take || { say err 'another setup is already running. Nothing was installed.'; return 1; }
-  local rc=1
+  local rc=1 inst="$STATE_DIR/opencode-install.sh"
   command -v npm >/dev/null && timeout 900 npm i -g --prefix "$HOME/.local" @opencode/cli@latest --allow-scripts=@opencode/cli >>"$INSTALL_LOG" 2>&1
   if find_real_opencode; then rc=0
-  elif curl -fsSL -m 120 https://opencode.ai/install -o "$STATE_DIR/opencode-install.sh" \
-    && XDG_BIN_DIR="$HOME/.local/bin" bash "$STATE_DIR/opencode-install.sh" >>"$INSTALL_LOG" 2>&1 \
-    && find_real_opencode; then rc=0
+  else
+    if curl -fsSL -m 120 https://opencode.ai/install -o "$inst" 2>/dev/null; then
+      if [ "$(sha256sum "$inst" 2>/dev/null | cut -d' ' -f1)" != "$OC_INSTALLER_SHA256" ]; then
+        say err 'the downloaded opencode installer failed its SHA-256 check. Nothing was run.'
+        log 'installer SHA-256 mismatch'
+      elif XDG_BIN_DIR="$HOME/.local/bin" bash "$inst" >>"$INSTALL_LOG" 2>&1 && find_real_opencode; then
+        rc=0
+      fi
+    fi
+    rm -f "$inst"
   fi
   setup_free
   [ "$rc" = 0 ] || say err "opencode could not be installed. Log: $INSTALL_LOG"
@@ -1259,7 +1406,7 @@ connect_setup(){
   OC_REAL=""; OC_LINK=""
   find_real_opencode
   if [ -z "$OC_REAL" ]; then say err "opencode was not found. Install it first: npm i -g @opencode/cli"; pause; return 0; fi
-  [ -f "$SELF" ] || { say err 'run the script from a file, not from a pipe or process substitution'; pause; return 0; }
+  self_ok || { say err 'run the script from a file, not from a pipe or process substitution'; pause; return 0; }
   cfg_set OC_EGRESS_DEFAULT "$OC_EGRESS_DEFAULT"; apply_setup
   say ok "setup done: opencode, opencodeinf and opencodeoc are in $BIN_DIR"
   pause
@@ -1292,7 +1439,7 @@ uninstall(){
   rm -f "$BIN_DIR/opencodeinf" "$BIN_DIR/opencodeoc" "$BIN_DIR/opencode-warp" "$BIN_DIR/opencode-tor" "$BIN_DIR/opencode-proxy"
   rm -f "$HOME/.local/share/applications/opencode-infinite.desktop" "$(desk_dir)/opencode-infinite.desktop"
   if [ -n "$OC_LINK" ]; then fix_old_shim; elif grep -q 'opencode-infinite' "$BIN_DIR/opencode" 2>/dev/null; then rm -f "$BIN_DIR/opencode"; fi
-  [ -f "$HOME/.bashrc" ] && sed -i '/opencode-infinite/d' "$HOME/.bashrc"
+  [ -f "$HOME/.bashrc" ] && sed -i '/^export PATH=.*# opencode-infinite$/d' "$HOME/.bashrc"
   cfg_set SETUP_DONE 0
   log 'uninstalled'
   say ok 'removed. The old opencode command is back where it was.'
@@ -1304,7 +1451,7 @@ cmd_state(){ if [ -x "$BIN_DIR/opencodeinf" ]; then echo installed; else echo 'n
 # Commands on their own (not tied to Connect with opencode): opencodeinf and opencodeoc in $BIN_DIR, folder on PATH
 commands_install(){ # commands_install [quiet]: quiet = --install, no pause
   local q=${1:-}
-  [ -f "$SELF" ] || { say err 'run the script from a file, not from a pipe or process substitution'; [ "$q" = quiet ] || pause; return 1; }
+  self_ok || { say err 'run the script from a file, not from a pipe or process substitution'; [ "$q" = quiet ] || pause; return 1; }
   OC_REAL=""; OC_LINK=""
   if ! find_real_opencode; then say err "opencode was not found. Install it first: npm i -g @opencode/cli"; [ "$q" = quiet ] || pause; return 1; fi
   mkdir -p "$BIN_DIR" "$APP_DIR"
@@ -1320,7 +1467,7 @@ commands_install(){ # commands_install [quiet]: quiet = --install, no pause
 commands_remove(){
   confirm 'Remove the opencode-infinite commands (opencodeinf, opencodeoc, opencode-warp/-tor/-proxy)? The opencode command and your settings are kept.' || return 0
   rm -f "$BIN_DIR/opencodeinf" "$BIN_DIR/opencodeoc" "$BIN_DIR/opencode-warp" "$BIN_DIR/opencode-tor" "$BIN_DIR/opencode-proxy"
-  if [ -z "$(ls -A "$BIN_DIR" 2>/dev/null)" ] && [ -f "$HOME/.bashrc" ]; then sed -i '/opencode-infinite/d' "$HOME/.bashrc"; fi
+  if [ -z "$(ls -A "$BIN_DIR" 2>/dev/null)" ] && [ -f "$HOME/.bashrc" ]; then sed -i '/^export PATH=.*# opencode-infinite$/d' "$HOME/.bashrc"; fi
   log 'commands removed'
   say ok 'commands removed. The folder stays on PATH while other files are in it.'
   pause
@@ -1336,7 +1483,7 @@ archive_file(){ # copy, compare sizes, delete the original only when they match
   rm -f "$1"
 }
 deep_reset(){
-  local desk stamp target f moved=0
+  local desk stamp target f moved=0 cleared=0
   confirm 'Close every OpenCode, move the chats to the Desktop and clear the saved tokens?' || return 0
   stop_opencode
   desk=$(desk_dir); stamp=$(date +%Y%m%d-%H%M%S)
@@ -1346,9 +1493,17 @@ deep_reset(){
   if [ -d "$DATA_DIR/storage" ] && mv "$DATA_DIR/storage" "$target/storage"; then moved=1; fi
   for f in opencode.db opencode.db-wal opencode.db-shm; do archive_file "$DATA_DIR/$f" "$target/$f" && moved=1; done
   # v2.60: tokens never go to the Desktop in plain text. backup_auth keeps a private copy (umask 077) under STATE_DIR.
-  if [ -f "$DATA_DIR/auth.json" ] && backup_auth && rm -f "$DATA_DIR/auth.json"; then say ok 'auth.json backed up privately and cleared.'; moved=1; fi
-  # v0.3.3: snapshot and cache go only when the tokens were backed up and removed
-  if [ ! -e "$DATA_DIR/auth.json" ]; then drop_snapshot; [ -n "$HOME" ] && rm -rf "$HOME/.cache/opencode"; fi
+  if [ -f "$DATA_DIR/auth.json" ] && backup_auth && rm -f "$DATA_DIR/auth.json"; then
+    say ok 'auth.json backed up privately and cleared.'; moved=1; cleared=1
+  fi
+  # The snapshot and the shared cache go only after this reset really backed up and removed the tokens.
+  # The cache is used by every launcher window, so it is left alone while another window is active.
+  if [ "$cleared" = 1 ]; then
+    drop_snapshot
+    if ! other_launcher_live && ! other_open; then
+      [ -n "${HOME:-}" ] && rm -rf "$HOME/.cache/opencode"
+    fi
+  fi
   if [ "$moved" = 0 ]; then rmdir "$target" 2>/dev/null; say warn 'nothing to archive.'
   else say ok 'archived. Tokens cleared.'; log "deep reset to $target"; fi
   pause
@@ -1396,6 +1551,7 @@ chats_menu(){
 # ---------------------------------------------------------------- updates
 update_launcher(){ # newest GitLab release only; the file must match SHA256SUMS at that tag. This script is backed up first
   local tag sum new
+  self_ok || return 0
   tag=$(curl -fsSL -m 10 "https://gitlab.com/api/v4/projects/88367491/releases?order_by=released_at&sort=desc&per_page=1" 2>/dev/null | grep -o '"tag_name":"v[0-9]*\.[0-9][0-9.]*"' | head -n1 | cut -d'"' -f4)
   [ -n "$tag" ] || return 0
   sum=$(curl -fsSL -m 10 "$REPO/-/raw/$tag/SHA256SUMS" 2>/dev/null | sed -n 's/^\([0-9a-f]\{64\}\) [ *]opencode-infinite\.sh$/\1/p' | head -n1)
@@ -1519,10 +1675,8 @@ OpenCode Infinite $VERSION
   opencodeinf --auto                 last folder, fastest installed route, new IP, fresh chat. No questions
   opencodeinf --install              write the commands and exit
   opencodeinf --preset NAME          OpenCode on WARP, TOR or PROXY in this folder (NAME = warp, tor, proxy)
-  opencodeinf --warp|--tor|--proxy   same as --preset NAME --here --same-ip --quiet
+  opencodeinf --warp|--tor|--proxy   same as --preset NAME --quiet (this folder, the current route)
   opencodeinf --run [args]           OpenCode in this terminal on the default route; args go to opencode
-  opencodeinf --here                 this folder (presets always use it)
-  opencodeinf --same-ip              keep the current route (default for presets)
   opencodeinf --new-ip               get a new IP before OpenCode starts
   opencodeinf --quiet                print only errors
   opencodeinf -- args                everything after -- goes to opencode
@@ -1659,36 +1813,35 @@ home(){
 cleanup(){
   if [ -t 1 ]; then printf '\e[?25h\e[0m'; fi  # no escape codes into a pipe or a log
   stty sane 2>/dev/null
-  lock_free  # this launcher no longer runs OpenCode, so another window may start
   # v2.60: Ctrl+C also stops the watcher started by run_session (WPID), not only the normal exit
-  [ -n "${WPID:-}" ] && kill "$WPID" 2>/dev/null
-  # stop only what this window started: its PID is the parent of the process in the pid file (a shared one stays up)
-  [ -f "$STATE_DIR/tor.pid" ] && [ "$(cut -d' ' -f4 "/proc/$(cat "$STATE_DIR/tor.pid")/stat" 2>/dev/null)" = "$$" ] && tor_stop
-  if [ -f "$STATE_DIR/privoxy.pid" ]; then
-    local pp; pp=$(cat "$STATE_DIR/privoxy.pid" 2>/dev/null)
-    # Same PID-reuse guard as tor: only a live privoxy started with this config is stopped.
-    if [ -n "$pp" ] && tr '\0' ' ' < "/proc/$pp/cmdline" 2>/dev/null | grep -qF "$STATE_DIR/privoxy.conf"; then kill "$pp" 2>/dev/null; fi
-    rm -f "$STATE_DIR/privoxy.pid"
+  [ -n "${WPID:-}" ] && kill "$WPID" 2>/dev/null; WPID=
+  # Own OpenCode first, before the lock is released, so no window is left running without its launcher (SH-002).
+  stop_opencode
+  rm -f "$CLOSE_REQ"
+  lock_free  # this launcher no longer runs OpenCode, so another window may start
+  launcher_unregister
+  # Tor/privoxy are shared by every launcher window: stop the verified daemons only when no other window is alive.
+  if ! other_launcher_live && ! other_open; then
+    [ -f "$STATE_DIR/tor.pid" ] && tor_stop
+    privoxy_stop
   fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
 
 # ---------------------------------------------------------------- entry (OCI_NO_MAIN=1 loads the functions only, for tests)
 if [ -z "${OCI_NO_MAIN:-}" ]; then
-  OPT_HELP=0; OPT_INSTALL=0; OPT_AUTO=0; OPT_QUIET=0; OPT_HERE=0; OPT_SAMEIP=0; NEWIP=0; RUN=0; PRESET=""; RUN_ARGS=()
+  OPT_HELP=0; OPT_INSTALL=0; OPT_AUTO=0; OPT_QUIET=0; NEWIP=0; RUN=0; PRESET=""; RUN_ARGS=()
   while [ $# -gt 0 ]; do
     case $1 in
       -h|--help) OPT_HELP=1;;
       --install) OPT_INSTALL=1;;
       --auto) OPT_AUTO=1;;
       --run) RUN=1; shift; RUN_ARGS+=("$@"); break;;   # the rest goes to opencode
-      --preset) PRESET=${2:-}; shift;;
-      --warp) PRESET=WARP; OPT_SAMEIP=1;;
-      --tor) PRESET=TOR; OPT_SAMEIP=1;;
-      --proxy) PRESET=PROXY; OPT_SAMEIP=1;;
-      --here) OPT_HERE=1;;
-      --same-ip) OPT_SAMEIP=1;;
+      --preset)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [[ $2 == -* ]]; then echo "--preset needs a value: warp, tor or proxy" >&2; exit 2; fi
+        PRESET=$2; shift;;
+      --warp) PRESET=WARP;;
+      --tor) PRESET=TOR;;
+      --proxy) PRESET=PROXY;;
       --new-ip) NEWIP=1;;
       --quiet) OPT_QUIET=1;;
       --) shift; RUN_ARGS+=("$@"); break;;
@@ -1699,6 +1852,9 @@ if [ -z "${OCI_NO_MAIN:-}" ]; then
   done
   [ "$OPT_HELP" = 1 ] && { print_help; exit 0; }
   if [ ${#RUN_ARGS[@]} -gt 0 ] && [ "$RUN" != 1 ] && [ -z "$PRESET" ]; then echo "unexpected argument: ${RUN_ARGS[0]} (try --help)" >&2; exit 2; fi
+  launcher_register
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
   load_cfg
   if [ "$SETUP_DONE" = 1 ]; then fix_old_shim; fi  # repairs an old shim at every start, also for the plain opencode command
   set_theme "$OCUI_THEME"
@@ -1707,7 +1863,20 @@ if [ -z "${OCI_NO_MAIN:-}" ]; then
   if [ "$OPT_INSTALL" = 1 ]; then commands_install quiet; exit $?; fi
   if [ "$OPT_AUTO" = 1 ]; then auto_run; exit $?; fi
   if [ -n "$PRESET" ]; then preset_run "$PRESET" "${RUN_ARGS[@]}"; exit $?; fi
-  if [ "$RUN" = 1 ]; then ensure_deps; OC_MODE_DEFAULT=CLI; if [ "$NEWIP" = 1 ]; then egress_new || { say err 'no new route.'; exit 1; }; ROUTE_READY=1; fi; run_session "$PWD" "${RUN_ARGS[@]}"; exit $?; fi  # the opencode command takes CLI arguments: always the CLI
+  if [ "$RUN" = 1 ]; then  # the opencode command takes CLI arguments: always the CLI
+    ensure_deps
+    OC_MODE_DEFAULT=CLI
+    if [ "$OC_EGRESS_DEFAULT" = ASK ]; then
+      if [ -t 0 ] && [ -t 1 ]; then
+        stty -echo -icanon 2>/dev/null
+        printf '\e[?25l'
+        pick_egress || exit 0
+      else EGRESS=$(auto_pick); fi
+    fi
+    case $EGRESS in WARP|TOR|PROXY|NONE) ;; *) say err 'no route selected.'; exit 1;; esac
+    if [ "$NEWIP" = 1 ]; then egress_new || { say err 'no new route.'; exit 1; }; ROUTE_READY=1; fi
+    run_session "$PWD" "${RUN_ARGS[@]}"; exit $?
+  fi
   stty -echo -icanon 2>/dev/null
   printf '\e[?25l'
   home
