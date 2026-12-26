@@ -31,7 +31,7 @@ This repository ships:
 |     Lane WARP           force mode=WARP                                |
 |     WARP conn           reconnect proxy :40000                         |
 |     WARP reg            guarded re-register + reconnect                |
-|     Sidecar             respawn :18130/:18131                          |
+|     Sidecar             respawn :18130/:18120                          |
 |     Rotate IP           guarded rotation                               |
 |     Session             stop opencode serve --service                  |
 |     Quit                                                               |
@@ -47,13 +47,16 @@ prints the same stack state non-interactively. Colors are stripped in the previe
 OpenCode CLI / TUI / server
   └─ plugin: ~/.config/opencode/plugins/opencode-infinite
        └─ infinite-sidecar
-            ├─ control API   http://127.0.0.1:18130
-            ├─ gate proxy    http://127.0.0.1:18131
+            ├─ control API   http://127.0.0.1:18130 (Bearer token)
+            ├─ gate proxy    http://127.0.0.1:18120
             └─ WARP lane     warp-cli → http://127.0.0.1:40000
 ```
 
 - **OpenCode** loads the plugin from `~/.config/opencode/plugins/opencode-infinite`
   automatically. No `opencode.jsonc` edits are needed.
+- **Control API auth**: every route on `:18130` needs `Authorization: Bearer <token>`. The token
+  is 64 hex chars in `~/.config/opencode-infinite-plugin/control.token`, written by the sidecar
+  on first start; the plugin and `oc` read it themselves.
 - **`infinite-sidecar`** is the recovery engine. The plugin reports free-tier limits to it,
   and the sidecar rotates the exit IP through the WARP proxy.
 - **Cloudflare WARP** is the exit tunnel. The repo's method uses the WARP app (`warp-svc` +
@@ -67,7 +70,7 @@ OpenCode CLI / TUI / server
 |---|---|
 | OS | CachyOS x86_64 (Arch-based) |
 | OpenCode CLI | `v2.6.7` |
-| Plugin | `0.3.0` |
+| Plugin | `0.6.1` |
 | Rust | `1.100.1` |
 | `cloudflare-warp-bin` | `2026.9.3927-1` |
 | Node.js / npm | `26.15.0` / `12.2.3` |
@@ -184,7 +187,11 @@ Inside OpenCode, use `/infinite status` or `/infinite new-ip` to check or rotate
 ```text
 oc                       interactive panel (↑/↓, Enter, q, y, Esc, Ctrl+C)
 oc status                full ON/OFF card with WARP and sidecar details
-oc doctor [--json]       read-only health check
+oc doctor [--json]       read-only health check (includes update-drift, local evidence)
+oc check-update          read-only drift check: plugin · oc · sidecar · upstream tag (exit 0/2/1)
+oc update [--force] [--plugin-only | --oc-only]
+                         fetch+merge origin/main, sync plugin, npm+cargo build, install oc,
+                         restart stack, repair lane, doctor (refuses dirty repo without --force)
 oc list                  list components: warp-svc, warp, infinite
 oc on  <component|all>   start one component or the whole stack
 oc off <component|all>   stop one component or the whole stack
@@ -192,14 +199,16 @@ oc toggle <component>    flip one component
 oc repair lane           force mode=WARP
 oc repair warp-conn      reconnect WARP proxy on :40000
 oc repair warp-reg       guarded WARP re-register + reconnect
-oc repair sidecar        restart the sidecar; refuses if 18130/18131 stay bound
+oc repair sidecar        restart the sidecar; refuses if 18130/18120 stay bound
 oc repair rotate         one guarded rotation (rotating=false, lane=WARP, live trace warp=on)
 oc repair session        stop `opencode serve --service` so the UI can restart cleanly
 ```
 
 `oc` runs `sudo` directly for `systemctl` actions and never reads or stores the password.
-Environment overrides: `OC_SIDECAR_BIN`, `OC_CONTROL_BASE`, `OC_PROXY_PORT`,
-`OC_WARP_SVC_UNIT`, `OC_DOCTOR_BURNED_WARN`, `OC_DOCTOR_LOG_WINDOW_MIN`.
+Environment overrides: `OC_SIDECAR_BIN`, `OC_PLUGIN_DIR`, `OC_REPO`, `OC_BIN`, `OC_REPO_BRANCH`,
+`OC_MIN_SIDECAR_BYTES`, `OC_CONTROL_BASE`, `OC_CONTROL_PORT`, `OC_GATE_PORT`, `OC_STATE_DIR`,
+`OC_TOKEN_FILE`, `OC_PROXY_PORT`, `OC_WARP_SVC_UNIT`, `OC_DOCTOR_BURNED_WARN`,
+`OC_DOCTOR_LOG_WINDOW_MIN`.
 
 ## Troubleshooting at a glance
 
@@ -213,7 +222,7 @@ OpenCode log errors.
 | Registration missing / invalid | `oc repair warp-reg` (wait 15 min after HTTP `429`) |
 | WARP proxy `:40000` down / trace fails | `oc repair warp-conn` |
 | Lane `AUTO` + `PROXY`, or frequent 502s | `oc repair lane` |
-| Sidecar API down or duplicate process | Check `ss -ltnp \| grep -E ':(18130\|18131)\b'`, then `oc repair sidecar` |
+| Sidecar API down or duplicate process | Check `ss -ltnp \| grep -E ':(18130\|18120)\b'` and that `~/.config/opencode-infinite-plugin/control.token` exists, then `oc repair sidecar` |
 | `rotating=true` stuck | Wait; do not rotate. If WARP trace is healthy and it stays stuck >90 s, `oc repair sidecar` |
 | OpenCode retry loop / stuck service | Press `Esc` twice in the TUI, then `oc repair session` if still stuck |
 | `burned >= 40` | Stop manual rotations (2–3 max); wait for UTC 00:00 reset or switch free model |
@@ -224,21 +233,22 @@ Full explanations, guarded rules, and raw checks are in [`docs/arch-linux.md`](d
 
 - **System WARP instead of `wireproxy`**: once enabled, `warp-svc` is a normal systemd service
   that survives reboots, and the sidecar already drives `warp-cli` on port `40000`.
-- **MASQUE + proxy mode**: matches the sidecar's `warp.rs` fixed port and avoids the legacy
+- **MASQUE + proxy mode**: matches the engine's fixed WARP port (`40000`) and avoids the legacy
   protocol.
 - **Plugin auto-discovery**: the plugin lives in `~/.config/opencode/plugins/`; OpenCode updates
   do not overwrite it and `opencode.jsonc` stays clean.
-- **Single sidecar on `18130`/`18131`**: control API and gate proxy stay predictable; `oc`
-  refuses to spawn a duplicate.
-- **Linux PATH fix**: `warp-cli` is resolved through `PATH`, so `/usr/bin/warp-cli` works
-  regardless of working directory.
+- **Single sidecar on `18130`/`18120`**: control API (bearer token) and gate proxy stay
+  predictable; `oc` refuses to spawn a duplicate.
+- **Linux PATH fix**: `warp-cli` is resolved through `PATH` by the vendored engine, so
+  `/usr/bin/warp-cli` works regardless of working directory (this fork carried the fix before
+  upstream shipped it in 0.6.x).
 
 ## Repository layout
 
 ```text
 docs/arch-linux.md             full Arch setup, command reference, troubleshooting
 plugin/linux/oc                Linux control panel and troubleshooter
-plugin/sidecar/src/warp.rs     warp-cli PATH resolution fix
+plugin/sidecar/                Rust sidecar (vendored infinite-core engine, 0.6.x)
 plugin/                        OpenCode plugin source
 ```
 

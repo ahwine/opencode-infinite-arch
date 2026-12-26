@@ -8,10 +8,20 @@
 # and oc never reads, captures, or stores the password anywhere.
 set -uo pipefail
 
-SIDECAR_BIN="${OC_SIDECAR_BIN:-$HOME/.config/opencode/plugins/opencode-infinite/sidecar/target/release/infinite-sidecar}"
+OC_VERSION='0.6.1'
+PLUGIN_DIR="${OC_PLUGIN_DIR:-$HOME/.config/opencode/plugins/opencode-infinite}"
+SIDECAR_BIN="${OC_SIDECAR_BIN:-$PLUGIN_DIR/sidecar/target/release/infinite-sidecar}"
 CONTROL_BASE="${OC_CONTROL_BASE:-http://127.0.0.1:18130}"
+CONTROL_PORT="${OC_CONTROL_PORT:-18130}"
+GATE_PORT="${OC_GATE_PORT:-18120}"
+STATE_DIR="${OC_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite-plugin}"
+TOKEN_FILE="${OC_TOKEN_FILE:-$STATE_DIR/control.token}"
 PROXY_PORT="${OC_PROXY_PORT:-40000}"
 WARP_SVC_UNIT="${OC_WARP_SVC_UNIT:-warp-svc}"
+REPO_DIR="${OC_REPO:-$HOME/opencode-infinite}"
+OC_BIN="${OC_BIN:-$HOME/.local/bin/oc}"
+REPO_BRANCH="${OC_REPO_BRANCH:-main}"
+MIN_SIDECAR_BYTES="${OC_MIN_SIDECAR_BYTES:-5000000}"
 
 COMPONENTS=(warp-svc warp infinite)
 
@@ -46,8 +56,26 @@ warp_port_listening() {
   ss -ltnH 2>/dev/null | grep -qE "[:.]${PROXY_PORT}[[:space:]]"
 }
 
+control_token() {
+  [[ -r $TOKEN_FILE ]] || return 0
+  local tok
+  tok=$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null)
+  [[ $tok =~ ^[0-9a-f]{64}$ ]] && printf '%s' "$tok"
+}
+
+# ctl_curl <curl args...> — control API (sidecar 0.6+) wants the bearer token from control.token
+ctl_curl() {
+  local tok
+  tok=$(control_token)
+  if [[ -n $tok ]]; then
+    curl -fsS -H "Authorization: Bearer ${tok}" "$@"
+  else
+    curl -fsS "$@"
+  fi
+}
+
 sidecar_json() {
-  curl -fsS --max-time 2 "${CONTROL_BASE}/status" 2>/dev/null
+  ctl_curl --max-time 2 "${CONTROL_BASE}/status" 2>/dev/null
 }
 
 json_flat() { # json_flat <json> <key> — flat status object only
@@ -56,6 +84,30 @@ json_flat() { # json_flat <json> <key> — flat status object only
     local v=${BASH_REMATCH[1]}
     printf '%s' "${v//\"/}"
   fi
+}
+
+json_get() { # json_get <json> <jq-path> — nested status fields (e.g. .options.auto)
+  jq -r "$2 // empty" 2>/dev/null <<<"$1"
+}
+
+file_size() { stat -c '%s' "$1" 2>/dev/null || printf 0; }
+file_mtime() { stat -c '%Y' "$1" 2>/dev/null || printf 0; }
+human_size() { awk -v b="${1:-0}" 'BEGIN { if (b >= 1048576) printf "%.1fM", b / 1048576; else if (b >= 1024) printf "%.1fK", b / 1024; else printf "%dB", b }'; }
+ver_lt() { # ver_lt a b -> true when a < b under sort -V
+  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1) == "$1" ]]
+}
+read_plugin_version() { # read_plugin_version <plugin-dir> -> package.json version
+  local f="$1/package.json"
+  [[ -r $f ]] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.version // empty' "$f" 2>/dev/null
+  else
+    sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1
+  fi
+}
+oc_file_version() { # oc_file_version <path-to-oc>
+  [[ -r $1 ]] || return 0
+  sed -n "s/^OC_VERSION='\([^']*\)'/\1/p" "$1" 2>/dev/null | head -n1
 }
 
 yn() { case $1 in true) printf yes ;; false) printf no ;; *) printf '%s' "${1:-?}" ;; esac; }
@@ -78,7 +130,7 @@ infinite_detail_lines() {
   j=$(sidecar_json)
   if [[ -z $j ]]; then printf 'no control API\n'; return; fi
   ok=$(yn "$(json_flat "$j" ok)")
-  enabled=$(yn "$(json_flat "$j" enabled)")
+  enabled=$(yn "$(json_get "$j" '.options.auto')")
   mode=$(json_flat "$j" mode)
   active=$(json_flat "$j" active)
   ip=$(json_flat "$j" ip)
@@ -153,12 +205,13 @@ doctor_collect() {
   DOC_SEV=(); DOC_ID=(); DOC_EV=(); DOC_ACT=(); DOC_SIDECAR_JSON=''
 
   local svc_state warp_out warp_rc reg_out reg_rc net j
-  local mode active ip enabled ok burned rotating warp warp_direct tor
+  local mode active ip enabled ok stopped burned rotating warp warp_direct tor
   local trace_out trace_rc trace_warp trace_ip trace_colo trace_err
   local proxy_port_up=0 trace_ok=0 burn_warn
   local ctl_up gate_up n_pids first
   local log_file log_window cutoff recent last_line last_err last_ts last_msg err_count log_pat
-  local -a sidecar_pids oc_pids
+  local ud_inst ud_repo ud_bin_ver ud_binsz=0 ud_binm=0 ud_pkgm=0 ud_gate ud_issue_txt
+  local -a sidecar_pids oc_pids ud_issues=()
 
   if svc_active; then
     doc_add ok warp-svc "active (${WARP_SVC_UNIT})" ""
@@ -226,7 +279,8 @@ doctor_collect() {
     mode=$(json_flat "$j" mode)
     active=$(json_flat "$j" active)
     ip=$(json_flat "$j" ip)
-    enabled=$(json_flat "$j" enabled)
+    enabled=$(json_get "$j" '.options.auto')
+    stopped=$(json_flat "$j" stopped)
     ok=$(json_flat "$j" ok)
     burned=$(json_flat "$j" burned)
     rotating=$(json_flat "$j" rotating)
@@ -239,8 +293,8 @@ doctor_collect() {
       doc_add crit sidecar-api "ok=$(val_none "$ok") · enabled=$(yn "$enabled") · mode=${mode:-?} · active=$(val_none "$active")" "inspect sidecar; keep WARP connected; restart sidecar only after confirming port owners"
     fi
   else
-    mode=''; active=''; ip=''; enabled=''; ok=''; burned=''; rotating=''; warp=''; warp_direct=''; tor=''
-    doc_add crit sidecar-api "no JSON from ${CONTROL_BASE}/status" "start sidecar: oc on infinite (confirm 18130 is free first)"
+    mode=''; active=''; ip=''; enabled=''; stopped=''; ok=''; burned=''; rotating=''; warp=''; warp_direct=''; tor=''
+    doc_add crit sidecar-api "no JSON from ${CONTROL_BASE}/status" "start sidecar: oc on infinite (confirm ${CONTROL_PORT} is free first; token: ${TOKEN_FILE})"
   fi
 
   mapfile -t sidecar_pids < <(pgrep -f '(^|/)infinite-sidecar([[:space:]]|$)' 2>/dev/null | sort -un)
@@ -248,17 +302,17 @@ doctor_collect() {
   if [[ $n_pids -eq 1 ]]; then
     doc_add ok sidecar-proc "1 process (pid ${sidecar_pids[0]})" ""
   elif [[ $n_pids -eq 0 ]]; then
-    doc_add crit sidecar-proc "no infinite-sidecar process" "start sidecar: oc on infinite (check port 18130 first)"
+    doc_add crit sidecar-proc "no infinite-sidecar process" "start sidecar: oc on infinite (check port ${CONTROL_PORT} first)"
   else
-    doc_add crit sidecar-proc "${n_pids} processes: ${sidecar_pids[*]}" "duplicate sidecar: identify owner via ss -ltnp :18130 :18131; stop extra PID(s); never spawn while 18130 is bound"
+    doc_add crit sidecar-proc "${n_pids} processes: ${sidecar_pids[*]}" "duplicate sidecar: identify owner via ss -ltnp :${CONTROL_PORT} :${GATE_PORT}; stop extra PID(s); never spawn while ${CONTROL_PORT} is bound"
   fi
 
-  if port_listening 18130; then ctl_up=up; else ctl_up=down; fi
-  if port_listening 18131; then gate_up=up; else gate_up=down; fi
+  if port_listening "$CONTROL_PORT"; then ctl_up=up; else ctl_up=down; fi
+  if port_listening "$GATE_PORT"; then gate_up=up; else gate_up=down; fi
   if [[ $ctl_up == up && $gate_up == up ]]; then
-    doc_add ok sidecar-ports "control 18130=up · gate 18131=up" ""
+    doc_add ok sidecar-ports "control ${CONTROL_PORT}=up · gate ${GATE_PORT}=up" ""
   else
-    doc_add crit sidecar-ports "control 18130=${ctl_up} · gate 18131=${gate_up}" "do not spawn a second sidecar; check ss -ltnp :18130 :18131 and sidecar process"
+    doc_add crit sidecar-ports "control ${CONTROL_PORT}=${ctl_up} · gate ${GATE_PORT}=${gate_up}" "do not spawn a second sidecar; check ss -ltnp :${CONTROL_PORT} :${GATE_PORT} and sidecar process"
   fi
 
   if [[ -n $j ]]; then
@@ -269,7 +323,7 @@ doctor_collect() {
         doc_add warn lane "mode=WARP · active=WARP (reported) · live trace failed" "state may be stale; restore warp=on first, then restart sidecar clean"
       fi
     elif [[ $mode == AUTO && $active == PROXY ]]; then
-      doc_add crit lane "mode=AUTO · active=PROXY (public proxy lane: 502 risk)" "force WARP when proxy is healthy: curl -sS -X POST ${CONTROL_BASE}/mode?mode=WARP"
+      doc_add crit lane "mode=AUTO · active=PROXY (public proxy lane: 502 risk)" "force WARP when proxy is healthy: oc repair lane"
     else
       doc_add warn lane "mode=${mode:-?} · active=$(val_none "$active") · warp_cli=$(yn "$warp") · warp_direct=$(yn "$warp_direct") · tor=$(yn "$tor")" "preferred lane is WARP; inspect before changing mode"
     fi
@@ -287,9 +341,13 @@ doctor_collect() {
     fi
 
     if [[ $enabled == true ]]; then
-      doc_add ok infinite-enabled "enabled=true" ""
+      doc_add ok infinite-enabled "enabled=yes (options.auto=true)" ""
     else
-      doc_add info infinite-enabled "enabled=$(val_none "$enabled")" "automatic recovery off; enable with POST ${CONTROL_BASE}/enable if intended"
+      doc_add info infinite-enabled "enabled=$(val_none "$enabled")" "automatic recovery off — turn Auto on in the plugin panel (POST /options {\"auto\":true})"
+    fi
+
+    if [[ $stopped == true ]]; then
+      doc_add warn infinite-stopped "stopped=true (stop-forever latch)" "recovery is gated: oc repair lane clears the stop, or resume in the plugin panel"
     fi
   fi
 
@@ -321,6 +379,48 @@ doctor_collect() {
     fi
   else
     doc_add info burned-count "burned=$(val_none "$burned")" ""
+  fi
+
+  # update-drift: local evidence only (no network, no writes)
+  ud_inst=$(read_plugin_version "$PLUGIN_DIR")
+  ud_repo=''
+  [[ -r "$REPO_DIR/plugin/package.json" ]] && ud_repo=$(read_plugin_version "$REPO_DIR/plugin")
+  ud_bin_ver=$(oc_file_version "$OC_BIN")
+  ud_issues=()
+  if [[ -z $ud_inst || $ud_inst == null ]]; then
+    ud_issues+=("installed plugin version unreadable (${PLUGIN_DIR}/package.json)")
+  else
+    [[ -n $ud_repo && $ud_repo != "$ud_inst" ]] && ud_issues+=("plugin installed=${ud_inst} repo=${ud_repo}")
+    [[ $ud_inst != "$OC_VERSION" ]] && ud_issues+=("plugin=${ud_inst} oc=${OC_VERSION}")
+  fi
+  [[ -n $ud_bin_ver && $ud_bin_ver != "$OC_VERSION" ]] && ud_issues+=("oc bin=${ud_bin_ver} this=${OC_VERSION}")
+  if [[ ! -f $SIDECAR_BIN ]]; then
+    ud_issues+=("sidecar binary missing (${SIDECAR_BIN})")
+  else
+    ud_binsz=$(file_size "$SIDECAR_BIN")
+    ud_binm=$(file_mtime "$SIDECAR_BIN")
+    ud_pkgm=$(file_mtime "$PLUGIN_DIR/package.json")
+    if [[ $ud_binsz =~ ^[0-9]+$ ]] && (( ud_binsz < MIN_SIDECAR_BYTES )); then
+      ud_issues+=("sidecar size=${ud_binsz}<${MIN_SIDECAR_BYTES}")
+    fi
+    if [[ $ud_binm =~ ^[0-9]+$ && $ud_pkgm =~ ^[0-9]+$ ]] && (( ud_binm < ud_pkgm )); then
+      ud_issues+=("sidecar older than package.json")
+    fi
+  fi
+  if [[ -z $(control_token) && -n $j ]]; then
+    ud_issues+=("control token missing/unreadable (${TOKEN_FILE})")
+  fi
+  if [[ -n $j ]]; then
+    ud_gate=$(json_flat "$j" gate)
+    if [[ -n $ud_gate && $ud_gate != "http://127.0.0.1:${GATE_PORT}" ]]; then
+      ud_issues+=("status gate=${ud_gate} expected=http://127.0.0.1:${GATE_PORT}")
+    fi
+  fi
+  if ((${#ud_issues[@]} == 0)); then
+    doc_add ok update-drift "plugin=${ud_inst:-?} · oc=${OC_VERSION} · sidecar=$(human_size "$ud_binsz") fresh · token=ok · gate=${GATE_PORT}" ""
+  else
+    ud_issue_txt=$(IFS=' · '; printf '%s' "${ud_issues[*]}")
+    doc_add warn update-drift "$ud_issue_txt" "run outside TUI: oc check-update → oc update"
   fi
 
   mapfile -t oc_pids < <(pgrep -f 'opencode serve --service' 2>/dev/null | sort -un)
@@ -523,7 +623,7 @@ on_infinite() {
     if [[ $i -eq 30 ]]; then err "control API did not respond after 15 seconds"; return 1; fi
   done
 
-  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=AUTO" >/dev/null 2>&1 || true
+  ctl_curl --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=AUTO" >/dev/null 2>&1 || true
   ok_on infinite
 }
 
@@ -556,7 +656,7 @@ off_warp() {
 
 off_infinite() {
   printf '> infinite: POST /stop...\n'
-  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/stop" >/dev/null 2>&1 || true
+  ctl_curl --max-time 5 -X POST "${CONTROL_BASE}/stop" >/dev/null 2>&1 || true
   local i
   for i in $(seq 1 20); do
     [[ -z $(sidecar_json) ]] && { ok_off infinite; return 0; }
@@ -645,7 +745,7 @@ repair_lane() {
   local j mode
   j=$(sidecar_json)
   [[ -n $j ]] || { err "sidecar control API is down — repair sidecar first"; return 1; }
-  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=WARP" >/dev/null || { err "POST /mode?mode=WARP failed"; return 1; }
+  ctl_curl --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=WARP" >/dev/null || { err "POST /mode?mode=WARP failed"; return 1; }
   mode=$(json_flat "$(sidecar_json)" mode)
   [[ $mode == WARP ]] && { printf '[ OK ] lane forced to WARP\n'; return 0; }
   err "lane is still ${mode:-?}"
@@ -695,11 +795,11 @@ repair_sidecar() {
     kill -9 "${pids[@]}" 2>/dev/null || true
   fi
   if command -v fuser >/dev/null 2>&1; then
-    fuser -k 18130/tcp 18131/tcp >/dev/null 2>&1 || true
+    fuser -k "${CONTROL_PORT}/tcp" "${GATE_PORT}/tcp" >/dev/null 2>&1 || true
   fi
   sleep 1
-  if port_listening 18130 || port_listening 18131; then
-    err "ports 18130/18131 still bound — check ss -ltnp"
+  if port_listening "$CONTROL_PORT" || port_listening "$GATE_PORT"; then
+    err "ports ${CONTROL_PORT}/${GATE_PORT} still bound — check ss -ltnp"
     return 1
   fi
   [[ -x $SIDECAR_BIN ]] || { err "sidecar binary missing: $SIDECAR_BIN"; return 1; }
@@ -707,7 +807,7 @@ repair_sidecar() {
   disown 2>/dev/null || true
   for ((i=1; i<=30; i++)); do [[ -n $(sidecar_json) ]] && break; sleep 0.5; done
   [[ -n $(sidecar_json) ]] || { err "sidecar control API did not respond"; return 1; }
-  curl -fsS --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=WARP" >/dev/null || true
+  ctl_curl --max-time 5 -X POST "${CONTROL_BASE}/mode?mode=WARP" >/dev/null || true
   printf '[ OK ] sidecar respawned · mode=WARP\n'
   return 0
 }
@@ -726,7 +826,7 @@ repair_rotate() {
   if [[ $burned =~ ^[0-9]+$ ]] && (( burned >= 40 )); then
     printf '[WARN] burned=%s (>=40) — stop after 2-3 manual rotates\n' "$burned"
   fi
-  curl -fsS --max-time 30 -X POST "${CONTROL_BASE}/rotate" || { err "POST /rotate failed"; return 1; }
+  ctl_curl --max-time 30 -X POST "${CONTROL_BASE}/rotate" || { err "POST /rotate failed"; return 1; }
   printf '> rotate requested — waiting for rotating=false\n'
   for ((i=1; i<=40; i++)); do
     [[ $(json_flat "$(sidecar_json)" rotating) == false ]] && break
@@ -754,6 +854,222 @@ repair_session() {
   ((${#pids[@]} == 0)) && { printf '[ OK ] session service stopped\n'; return 0; }
   err "still running: ${pids[*]}"
   return 1
+}
+
+# ---------- update check & update (fork sync) ----------
+kill_matching() { # kill_matching <signal> <pgrep -f pattern> — never signals self or ancestors
+  local sig=$1 pat=$2 p pp=$$ self=' '
+  while [[ -n $pp && $pp =~ ^[0-9]+$ && $pp -ne 1 ]]; do
+    self+="$pp "
+    pp=$(ps -o ppid= -p "$pp" 2>/dev/null | tr -d ' ')
+  done
+  while IFS= read -r p; do
+    [[ -n $p && $self != *" $p "* ]] || continue
+    kill "-${sig}" "$p" 2>/dev/null || true
+  done < <(pgrep -f -- "$pat" 2>/dev/null)
+}
+
+cmd_check_update() {
+  if [[ $# -gt 0 ]]; then
+    case $1 in
+      -h|--help) usage; return 0 ;;
+      *) err "check-update: unexpected argument: $1"; return 1 ;;
+    esac
+  fi
+  local pkg="$PLUGIN_DIR/package.json" inst_ver repo_ver oc_ver bin_ver tag tag_ver
+  local bin_m=0 pkg_m=0 ahead=0 behind=0 sidecar_state n
+  local -a updates=() notes=()
+
+  [[ -r $pkg ]] || { err "installed plugin package.json not readable: $pkg"; return 1; }
+  inst_ver=$(read_plugin_version "$PLUGIN_DIR")
+  [[ -n $inst_ver && $inst_ver != null ]] || { err "cannot read installed plugin version: $pkg"; return 1; }
+  [[ -d $REPO_DIR/.git ]] || { err "repo not found: $REPO_DIR"; return 1; }
+
+  git -C "$REPO_DIR" fetch origin --tags --quiet 2>/dev/null || { err "git fetch origin failed: $REPO_DIR"; return 1; }
+
+  repo_ver=$(read_plugin_version "$REPO_DIR/plugin")
+  oc_ver=$OC_VERSION
+  bin_ver=$(oc_file_version "$OC_BIN")
+  tag=$(git -C "$REPO_DIR" tag -l 'plugin-v*' | sort -V | tail -n1)
+  tag_ver=${tag#plugin-v}
+  read -r ahead behind < <(git -C "$REPO_DIR" rev-list --left-right --count "HEAD...origin/${REPO_BRANCH}" 2>/dev/null || echo '0 0')
+  ahead=${ahead:-0}
+  behind=${behind:-0}
+
+  if [[ ! -f $SIDECAR_BIN ]]; then
+    sidecar_state='missing'
+  else
+    local bin_sz
+    bin_sz=$(file_size "$SIDECAR_BIN")
+    bin_m=$(file_mtime "$SIDECAR_BIN")
+    pkg_m=$(file_mtime "$pkg")
+    if [[ $bin_sz =~ ^[0-9]+$ ]] && (( bin_sz < MIN_SIDECAR_BYTES )); then
+      sidecar_state="stale (size=${bin_sz} < ${MIN_SIDECAR_BYTES})"
+    elif [[ $bin_m =~ ^[0-9]+$ && $pkg_m =~ ^[0-9]+$ ]] && (( bin_m < pkg_m )); then
+      sidecar_state="stale (older than package.json)"
+    else
+      sidecar_state="fresh ($(human_size "$bin_sz"))"
+    fi
+  fi
+
+  if [[ -n $repo_ver && $repo_ver != "$inst_ver" ]]; then
+    if ver_lt "$inst_ver" "$repo_ver"; then
+      updates+=("repo plugin ${repo_ver} is newer than installed ${inst_ver}")
+    else
+      notes+=("repo plugin ${repo_ver} differs from installed ${inst_ver} (local ahead)")
+    fi
+  fi
+  if [[ $inst_ver != "$oc_ver" ]]; then
+    if ver_lt "$oc_ver" "$inst_ver"; then
+      updates+=("oc ${oc_ver} is older than installed plugin ${inst_ver}")
+    else
+      notes+=("oc ${oc_ver} is newer than installed plugin ${inst_ver}")
+    fi
+  fi
+  if [[ -n $bin_ver && $bin_ver != "$oc_ver" ]]; then
+    updates+=("installed oc bin ${bin_ver} differs from running oc ${oc_ver}")
+  fi
+  if [[ -n $tag_ver && $tag_ver != "$inst_ver" ]] && ver_lt "$inst_ver" "$tag_ver"; then
+    updates+=("upstream tag ${tag} is newer than installed ${inst_ver}")
+  fi
+  if [[ $behind =~ ^[0-9]+$ ]] && (( behind > 0 )); then
+    updates+=("local branch is ${behind} commit(s) behind origin/${REPO_BRANCH}")
+  fi
+  if [[ $ahead =~ ^[0-9]+$ ]] && (( ahead > 0 )); then
+    notes+=("local branch is ${ahead} commit(s) ahead of origin/${REPO_BRANCH} (unpushed)")
+  fi
+  if [[ $sidecar_state == stale* || $sidecar_state == missing ]]; then
+    updates+=("sidecar binary ${sidecar_state}")
+  fi
+
+  printf 'oc %s · plugin installed %s · repo %s · oc bin %s\n' "$oc_ver" "$inst_ver" "${repo_ver:-?}" "${bin_ver:-?}"
+  printf 'upstream tag: %s · origin/%s: %s behind, %s ahead\n' "${tag:-none}" "$REPO_BRANCH" "$behind" "$ahead"
+  printf 'sidecar: %s (%s)\n' "$sidecar_state" "$SIDECAR_BIN"
+  for n in "${notes[@]}"; do printf 'note: %s\n' "$n"; done
+  if ((${#updates[@]} > 0)); then
+    for n in "${updates[@]}"; do printf 'update available: %s\n' "$n"; done
+    return 2
+  fi
+  printf 'up to date\n'
+  return 0
+}
+
+cmd_update() {
+  local force=0 plugin_only=0 oc_only=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --force) force=1 ;;
+      --plugin-only) plugin_only=1 ;;
+      --oc-only) oc_only=1 ;;
+      -h|--help) usage; return 0 ;;
+      *) err "update: unknown option: $arg"; return 2 ;;
+    esac
+  done
+  if (( plugin_only && oc_only )); then
+    err "update: --plugin-only and --oc-only are mutually exclusive"
+    return 2
+  fi
+
+  local before_pkg after_pkg tmp repo_ver oc_run i drc
+  local -a stale=()
+
+  if (( ! oc_only )); then
+    [[ -d $REPO_DIR/.git ]] || { err "repo not found: $REPO_DIR"; return 1; }
+    if (( ! force )) && [[ -n $(git -C "$REPO_DIR" status --porcelain) ]]; then
+      git -C "$REPO_DIR" status --short | head -n 10 >&2
+      err "repo has uncommitted changes: $REPO_DIR (commit/stash first, or pass --force)"
+      return 1
+    fi
+
+    printf '> git fetch origin --tags\n'
+    git -C "$REPO_DIR" fetch origin --tags || { err "git fetch failed: $REPO_DIR"; return 1; }
+
+    printf '> git merge --no-edit origin/%s\n' "$REPO_BRANCH"
+    if ! git -C "$REPO_DIR" merge --no-edit "origin/${REPO_BRANCH}"; then
+      err "merge failed or conflicted — resolve manually in $REPO_DIR (no auto-resolve)"
+      return 1
+    fi
+
+    repo_ver=$(read_plugin_version "$REPO_DIR/plugin")
+    [[ -n $repo_ver && $repo_ver != null ]] || { err "cannot read $REPO_DIR/plugin/package.json version"; return 1; }
+    printf '> plugin version: %s\n' "$repo_ver"
+
+    before_pkg=''
+    [[ -f $PLUGIN_DIR/package.json ]] && before_pkg=$(sha256sum "$PLUGIN_DIR/package.json" | cut -d' ' -f1)
+
+    printf '> sync %s/plugin → %s (keep node_modules + sidecar/target)\n' "$REPO_DIR" "$PLUGIN_DIR"
+    mkdir -p "$PLUGIN_DIR" || { err "cannot create $PLUGIN_DIR"; return 1; }
+    ( cd "$REPO_DIR/plugin" && tar --exclude=./node_modules --exclude=./sidecar/target --exclude=./package-lock.json -cf - . ) \
+      | tar -C "$PLUGIN_DIR" -xf - || { err "plugin sync copy failed"; return 1; }
+    tmp=$(mktemp -d) || { err "mktemp failed"; return 1; }
+    ( cd "$REPO_DIR/plugin" && find . \( -path ./node_modules -o -path ./sidecar/target \) -prune -o -type f -print | sed 's|^\./||' | sort ) > "$tmp/src.list"
+    ( cd "$PLUGIN_DIR" && find . \( -path ./node_modules -o -path ./sidecar/target -o -path ./package-lock.json \) -prune -o -type f -print | sed 's|^\./||' | sort ) > "$tmp/dst.list"
+    mapfile -t stale < <(comm -23 "$tmp/dst.list" "$tmp/src.list")
+    if ((${#stale[@]} > 0)); then
+      printf '> remove %d stale file(s)\n' "${#stale[@]}"
+      for i in "${stale[@]}"; do rm -f -- "$PLUGIN_DIR/$i"; done
+    fi
+    rm -rf "$tmp"
+
+    after_pkg=$(sha256sum "$PLUGIN_DIR/package.json" | cut -d' ' -f1)
+    if [[ ! -d $PLUGIN_DIR/node_modules || $before_pkg != "$after_pkg" ]]; then
+      printf '> npm install --omit=dev --no-audit --no-fund\n'
+      ( cd "$PLUGIN_DIR" && npm install --omit=dev --no-audit --no-fund ) || { err "npm install failed in $PLUGIN_DIR"; return 1; }
+    else
+      printf '> npm install skipped (package.json unchanged)\n'
+    fi
+
+    printf '> cargo build --release --locked\n'
+    ( cd "$PLUGIN_DIR/sidecar" && cargo build --release --locked ) || { err "cargo build failed in $PLUGIN_DIR/sidecar"; return 1; }
+    [[ -x $SIDECAR_BIN ]] || { err "sidecar binary missing after build: $SIDECAR_BIN"; return 1; }
+    printf '[ OK ] sidecar built: %s (%s)\n' "$SIDECAR_BIN" "$(human_size "$(file_size "$SIDECAR_BIN")")"
+  fi
+
+  if (( ! plugin_only )); then
+    [[ -f $REPO_DIR/plugin/linux/oc ]] || { err "missing $REPO_DIR/plugin/linux/oc"; return 1; }
+    mkdir -p "$(dirname "$OC_BIN")" || { err "cannot create $(dirname "$OC_BIN")"; return 1; }
+    install -m 0755 "$REPO_DIR/plugin/linux/oc" "$OC_BIN" || { err "failed to install $OC_BIN"; return 1; }
+    bash -n "$OC_BIN" || { err "syntax check failed on $OC_BIN"; return 1; }
+    printf '[ OK ] oc installed: %s (%s)\n' "$OC_BIN" "$(oc_file_version "$OC_BIN")"
+  fi
+
+  if (( plugin_only || oc_only )); then
+    return 0
+  fi
+
+  printf '> stopping stack (opencode · infinite-sidecar · ports %s/%s/18131)\n' "$CONTROL_PORT" "$GATE_PORT"
+  kill_matching TERM opencode
+  kill_matching KILL infinite-sidecar
+  if command -v fuser >/dev/null 2>&1; then
+    fuser -k "${CONTROL_PORT}/tcp" "${GATE_PORT}/tcp" 18131/tcp >/dev/null 2>&1 || true
+  fi
+  for i in $(seq 1 20); do
+    if ! port_listening "$CONTROL_PORT" && ! port_listening "$GATE_PORT" && ! port_listening 18131; then break; fi
+    sleep 0.5
+  done
+  if port_listening "$CONTROL_PORT" || port_listening "$GATE_PORT" || port_listening 18131; then
+    err "ports still bound (${CONTROL_PORT}/${GATE_PORT}/18131) — check ss -ltnp and stop the owner first"
+    return 1
+  fi
+
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus}"
+  printf '> DBUS_SESSION_BUS_ADDRESS=%s\n' "$DBUS_SESSION_BUS_ADDRESS"
+
+  oc_run=$OC_BIN
+  [[ -x $oc_run ]] || oc_run="$REPO_DIR/plugin/linux/oc"
+  printf '> %s on all\n' "$oc_run"
+  "$oc_run" on all || { err "oc on all failed"; return 1; }
+  printf '> %s repair lane\n' "$oc_run"
+  "$oc_run" repair lane || { err "oc repair lane failed"; return 1; }
+  printf '> %s doctor\n' "$oc_run"
+  "$oc_run" doctor
+  drc=$?
+  if (( drc != 0 )); then
+    err "oc doctor reported issues (exit ${drc})"
+    return "$drc"
+  fi
+  printf '[ OK ] update complete · plugin %s · lane WARP · doctor clean\n' "$(read_plugin_version "$PLUGIN_DIR")"
+  return 0
 }
 
 # ---------- dispatch helpers ----------
@@ -1038,6 +1354,9 @@ doc_check_suggest() { # check id, sev, evidence -> detail-pane suggestion line
     opencode-log)
       [[ $sev == warn ]] && printf 'no panel repair — Esc 2x if retry loop active; check lane/limit'
       ;;
+    update-drift)
+      [[ $sev == warn ]] && printf 'run outside TUI: oc check-update → oc update'
+      ;;
   esac
   return 0
 }
@@ -1068,6 +1387,7 @@ doc_recommend() { # sets DOC_REC_SEV/MENU/LABEL/REASON from current DOC_* arrays
           burned-count) DOC_REC_REASON="$ev — don't Rotate IP; wait UTC reset 00:00 or switch free model" ;;
           rotation)     DOC_REC_REASON="$ev — wait for rotating=false; do not Rotate IP" ;;
           opencode-log) DOC_REC_REASON="recent log errors — Esc 2x if retry loop active; check lane/limit" ;;
+          update-drift) DOC_REC_REASON="$ev — run outside TUI: oc update" ;;
           *)            DOC_REC_REASON="$id: $ev" ;;
         esac
         return 0
@@ -1497,7 +1817,11 @@ usage:
                                Sidecar · Rotate IP · Session · Quit
                          doctor: ↑/↓ check · Enter refresh · r pick recommended option · Esc/q back
   oc status              ON/OFF card with full details
-  oc doctor [--json]     read-only troubleshooting check (WARP live trace · sidecar · burn · log)
+  oc doctor [--json]     read-only troubleshooting check (WARP live trace · sidecar · burn · log · update-drift)
+  oc check-update        read-only drift check (exit 0 up to date · 2 update available · 1 error)
+  oc update [--force] [--plugin-only | --oc-only]
+                         fetch+merge origin/main, sync plugin, npm/cargo build,
+                         install oc, restart stack, repair lane, doctor
   oc repair <action>     lane | warp-conn | warp-reg | sidecar | rotate | session
   oc on  <component>     start one component (refused if already ON)
   oc off <component>     stop one component (refused if already OFF)
@@ -1519,6 +1843,8 @@ case $cmd in
   menu) menu ;;
   status) print_status ;;
   doctor) cmd_doctor "$@"; exit $? ;;
+  check-update) cmd_check_update "$@"; exit $? ;;
+  update) cmd_update "$@"; exit $? ;;
   list) printf '%s\n' "${COMPONENTS[@]}" ;;
   on|start)
     [[ $# -ge 1 ]] || { usage >&2; exit 2; }

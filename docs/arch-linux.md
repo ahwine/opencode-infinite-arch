@@ -10,12 +10,17 @@ The stack is:
 OpenCode (CLI/TUI/server)
   └─ plugin: ~/.config/opencode/plugins/opencode-infinite
        └─ infinite-sidecar
-            ├─ control API  http://127.0.0.1:18130
-            ├─ gate proxy   http://127.0.0.1:18131
+            ├─ control API  http://127.0.0.1:18130  (Bearer token: control.token)
+            ├─ gate proxy   http://127.0.0.1:18120
             └─ WARP lane    warp-cli → http://127.0.0.1:40000
 ```
 
-Tested on CachyOS x86_64 with OpenCode `v2.6.7`, plugin `0.3.0`, Rust `1.100.1`,
+Every sidecar control route requires `Authorization: Bearer <token>`. The token is 64 hex chars
+in `~/.config/opencode-infinite-plugin/control.token`, written by the sidecar on first start
+(mode `0600`) and read automatically by the plugin and by `oc`. Manual `curl` calls need the
+header too.
+
+Tested on CachyOS x86_64 with OpenCode `v2.6.7`, plugin `0.6.1`, Rust `1.100.1`,
 `cloudflare-warp-bin 2026.9.3927-1`, Node `26.15.0`, npm `12.2.3`, `jq 1.8.2`, `iproute2 7.3.0`.
 
 ## 1. Packages
@@ -134,6 +139,7 @@ Plugin state lives outside the plugin directory, so updating the plugin does not
 
 ```text
 ~/.config/opencode-infinite-plugin/state.json
+~/.config/opencode-infinite-plugin/control.token      # bearer token for the 18130 control API (0600)
 ~/.config/opencode-infinite-plugin/warp-direct.json   # only when WARP_DIRECT/wireproxy is used
 ```
 
@@ -153,7 +159,7 @@ oc doctor
 ```
 
 - `oc on all` starts `warp-svc` (via `sudo`), brings up the WARP proxy on `40000`, starts
-  `infinite-sidecar` on `18130`/`18131`, and enables recovery.
+  `infinite-sidecar` on `18130`/`18120`, and enables recovery.
 - `oc repair lane` forces `mode=WARP`; without it the sidecar may stay in `AUTO` and pick public
   proxies on a later rotation.
 - `oc doctor` is read-only. Exit code `0` means no warnings, `1` warnings, `2` critical findings,
@@ -174,13 +180,17 @@ Inside a chat, `/infinite status` and `/infinite new-ip` should now work through
 oc                          interactive single-screen panel
 oc status                   full ON/OFF card with details
 oc doctor [--json]          read-only health check (exit 0 ok, 1 warn, 2 crit, 3 usage)
+oc check-update             read-only drift check (exit 0 up to date, 2 update available, 1 error)
+oc update [--force] [--plugin-only | --oc-only]
+                            fetch+merge origin/main, sync plugin, npm+cargo build, install oc,
+                            restart stack, repair lane, doctor; refuses dirty repo without --force
 oc on  <component|all>      start one component or the whole stack
 oc off <component|all>      stop one component or the whole stack
 oc toggle <component>       flip one component
 oc repair lane              force mode=WARP
 oc repair warp-conn         disconnect → MASQUE → proxy :40000 → connect
 oc repair warp-reg          guarded WARP re-register + reconnect
-oc repair sidecar           restart the sidecar; refuses to respawn if 18130/18131 stay bound
+oc repair sidecar           restart the sidecar; refuses to respawn if 18130/18120 stay bound
 oc repair rotate            one guarded rotation, only when rotating=false and lane=WARP
 oc repair session           stop `opencode serve --service` so the UI can restart cleanly
 oc list                     list components
@@ -196,6 +206,10 @@ Environment overrides:
 
 ```text
 OC_SIDECAR_BIN            sidecar binary path
+OC_PLUGIN_DIR             installed plugin dir (default ~/.config/opencode/plugins/opencode-infinite)
+OC_REPO                   fork repo dir (default ~/opencode-infinite)
+OC_BIN                    installed oc path (default ~/.local/bin/oc)
+OC_MIN_SIDECAR_BYTES      stale-binary size floor for check-update/update-drift (default 5000000)
 OC_CONTROL_BASE           default http://127.0.0.1:18130
 OC_PROXY_PORT             default 40000
 OC_WARP_SVC_UNIT          default warp-svc
@@ -212,7 +226,7 @@ Run `oc doctor` first. It checks, read-only:
 
 - `warp-svc` systemd state and `warp-cli` registration/status;
 - that `127.0.0.1:40000` listens and a live trace through it reports `warp=on`;
-- sidecar `/status` JSON, single process, and ports `18130`/`18131`;
+- sidecar `/status` JSON (with the `control.token` bearer header), single process, and ports `18130`/`18120`;
 - lane (`WARP` preferred; `AUTO/PROXY` flagged), `rotating`, `burned` count, and IP consistency
   between `/status` and the live trace;
 - recent `ERR_PROXY_TUNNEL`, `Free usage limit reached`, rotation, registration, and
@@ -224,7 +238,7 @@ Run `oc doctor` first. It checks, read-only:
 | `warp-reg` crit (`Registration Missing`, `Does not exist`) | Device registration was removed or invalidated | `oc repair warp-reg`; if HTTP 429, wait 15 minutes |
 | `warp-status` crit (`Unable`, no response) | WARP daemon is up but the device/connection is not usable | `oc repair warp-conn`; if Unable persists, `oc repair warp-reg` |
 | `proxy-port` crit (`:40000 not listening`) or `warp-answer` crit | WARP proxy is down or does not pass traffic | `oc repair warp-conn` |
-| `sidecar-api` crit / ports down | Control API or gate is not reachable | Check `ss -ltnp \| grep -E ':(18130\|18131)\b'`; then `oc repair sidecar` |
+| `sidecar-api` crit / ports down | Control API or gate is not reachable (or token missing/mismatched) | Check `ss -ltnp \| grep -E ':(18130\|18120)\b'`; verify `~/.config/opencode-infinite-plugin/control.token` exists; then `oc repair sidecar` |
 | `sidecar-proc` crit (duplicate PIDs) | More than one sidecar; port 18130 is already bound | Identify the owner with `ss -ltnp`; `oc repair sidecar` |
 | `lane` crit/warn (`AUTO` + `PROXY`, or not `WARP`) | Public proxy lane is active; 502 risk | `oc repair lane` |
 | `rotation` crit/warn (`rotating=true`) | Rotation is still running or stuck | Do **not** call `/rotate`; wait. If WARP trace is healthy and it stays stuck >90 s, `oc repair sidecar`; if WARP does not answer, `oc repair warp-conn` |
@@ -247,9 +261,10 @@ Useful raw checks:
 
 ```bash
 oc status
-curl -fsS http://127.0.0.1:18130/status | jq .
+curl -fsS -H "Authorization: Bearer $(cat ~/.config/opencode-infinite-plugin/control.token)" \
+  http://127.0.0.1:18130/status | jq .
 curl --proxy http://127.0.0.1:40000 -fsS https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(warp|ip)='
-ss -ltnp | grep -E ':(40000|18130|18131)\b'
+ss -ltnp | grep -E ':(40000|18130|18120)\b'
 warp-cli status
 journalctl -u warp-svc -n 100 --no-pager
 ```
@@ -261,10 +276,11 @@ journalctl -u warp-svc -n 100 --no-pager
   Not installing `wireproxy` keeps the lane deterministic and matchable by `oc`.
 - **MASQUE + proxy mode**: `warp-cli tunnel protocol set MASQUE` avoids the legacy protocol and
   `warp-cli mode proxy` opens the local proxy used by the plugin gate. `proxy port 40000` matches
-  `warp.rs`'s fixed `PORT`.
+  the engine's fixed WARP port.
 - **Plugin in `~/.config/opencode/plugins/`**: OpenCode auto-discovers it, so OpenCode updates do
   not overwrite it and `opencode.jsonc` stays clean.
-- **Sidecar on `18130`/`18131`**: `18130` is control/status and `18131` is the forward-proxy gate
+- **Sidecar on `18130`/`18120`**: `18130` is control/status (bearer token from
+  `~/.config/opencode-infinite-plugin/control.token`) and `18120` is the forward-proxy gate
   OpenCode points at. Keep those ports free for one sidecar only.
 - **PATH lookup for `warp-cli`**: the sidecar resolves `warp-cli` through `PATH` on Linux (and
   macOS/Windows fallbacks), so the Arch package in `/usr/bin` is found regardless of the current
