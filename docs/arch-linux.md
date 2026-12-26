@@ -201,7 +201,11 @@ Components are `warp-svc`, `warp`, and `infinite`.
 Panel keys: `↑/↓` or `j/k` select, `Enter` run, `q` quit with confirmation, `y` confirm an action,
 `r` jump to the recommended doctor fix, `Esc` back from doctor, `Ctrl+C` quit immediately. Without
 a TTY the numeric fallback menu is used. The panel menu also exposes `Check update` (read-only,
-same as `oc check-update`) and `Update` (full `oc update`, asks for confirmation).
+same as `oc check-update`), `Update` (full `oc update`, asks for confirmation), `Pause auto`
+(`POST /options {"auto":false}`, asks for confirmation) and `Resume auto` (`POST /options
+{"auto":true}`, asks for confirmation). Pause/Resume send the full current options object with only
+`auto` changed, then re-read `/status` and print the resulting `options.auto`; on sidecar/auth
+failure they print the error and change nothing else.
 
 Environment overrides:
 
@@ -216,6 +220,7 @@ OC_PROXY_PORT             default 40000
 OC_WARP_SVC_UNIT          default warp-svc
 OC_DOCTOR_BURNED_WARN     default 40
 OC_DOCTOR_LOG_WINDOW_MIN  default 15
+OC_DOCTOR_LIMIT_WINDOW_MIN default 60 (pending-limit-log scan window)
 ```
 
 `oc` never reads or stores the sudo password: root actions call `sudo` directly, and sudo prompts
@@ -231,7 +236,14 @@ Run `oc doctor` first. It checks, read-only:
 - lane (`WARP` preferred; `AUTO/PROXY` flagged), `rotating`, `burned` count, and IP consistency
   between `/status` and the live trace;
 - recent `ERR_PROXY_TUNNEL`, `Free usage limit reached`, rotation, registration, and
-  WARP-no-answer entries in `~/.local/share/opencode/log/opencode.log`.
+  WARP-no-answer entries in `~/.local/share/opencode/log/opencode.log`;
+- auto-resume state from `/status` and the log: `auto-recovery` (`options.auto`; warn when `true`
+  while a limit/429 or cooldown is live), `rate-limited` (`rateLimited=true` or message containing
+  `429`), `recovering` (`recovering=true` or `attempt`/`budget` > 0), and `pending-limit-log`
+  (`Free usage limit reached` / `You've used today's free messages` in a wider 60-minute window;
+  override with `OC_DOCTOR_LIMIT_WINDOW_MIN`). When auto is on and one of these fires, the doctor
+  recommends `Esc 2x`, sending no prompt, waiting for `rotating=false` + `rateLimited` gone, or
+  using the panel's `Pause auto`.
 
 | Symptom / doctor check | What it means | Safe action |
 |---|---|---|
@@ -246,6 +258,10 @@ Run `oc doctor` first. It checks, read-only:
 | `burned-count` warn (`>=40`) | Many exits already spent | Stop manual rotations (max 2–3); wait for UTC 00:00 reset or switch free model |
 | `stale-state` warn (status IP differs from live trace) | Sidecar status lags the real WARP exit | Wait for it to settle; if persistent and WARP is healthy, `oc repair sidecar` |
 | OpenCode log warnings / retry loop | Repeated 502/limit errors in the last 15 minutes | Press `Esc` twice in the TUI to stop retries; verify `warp=on` with `oc repair warp-conn`; check lane/limit; then `oc repair session` if the server is stuck |
+| `auto-recovery` warn (`options.auto=true` + limit/429/cooldown) | Auto-recovery is armed while a limit or 429 cooldown is active; queued prompts can auto-resume when it clears | Do not send a prompt; `Esc` 2x; wait for `rotating=false` and `rateLimited` gone; or use panel `Pause auto` (`POST /options {"auto":false}`) |
+| `rate-limited` warn (`rateLimited=true` or `message` has `429`) | Sidecar is in registration/HTTP 429 cooldown | Do not send a prompt; wait out the cooldown; confirm `rotating=false` and `rateLimited` cleared; use `Pause auto` if needed |
+| `recovering` warn (`recovering=true` or `attempt`/`budget`) | Retry / auto-resume loop is currently running | Do not send a prompt; `Esc` 2x; wait for it to finish or `Pause auto` |
+| `pending-limit-log` warn (limit line in last 60 min) | A recent free-limit hit; pending prompts may auto-execute | Do not send a prompt; `Esc` 2x; wait for recovery to settle or `Pause auto` |
 
 Guarded rules:
 

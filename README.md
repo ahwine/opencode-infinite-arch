@@ -36,6 +36,8 @@ This repository ships:
 |     Session             stop opencode serve --service                  |
 |     Check update        read-only plugin/oc/sidecar/upstream drift     |
 |     Update              sync+build+install · restart stack             |
+|     Pause auto          options.auto=false · stop auto-resume          |
+|     Resume auto         options.auto=true · allow auto-recovery        |
 |     Quit                                                               |
 +------------------------------------------------------------------------+
 ```

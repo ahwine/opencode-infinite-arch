@@ -86,8 +86,8 @@ json_flat() { # json_flat <json> <key> — flat status object only
   fi
 }
 
-json_get() { # json_get <json> <jq-path> — nested status fields (e.g. .options.auto)
-  jq -r "$2 // empty" 2>/dev/null <<<"$1"
+json_get() { # json_get <json> <jq-path> — nested status fields; keeps false, drops null
+  jq -r "$2 | values" 2>/dev/null <<<"$1" | head -n1
 }
 
 file_size() { stat -c '%s' "$1" 2>/dev/null || printf 0; }
@@ -127,10 +127,13 @@ status_of() {
 
 infinite_detail_lines() {
   local j mode enabled active ip proxy burned rotating warp warp_direct tor gate control ok
+  local rate_limited recovering
   j=$(sidecar_json)
   if [[ -z $j ]]; then printf 'no control API\n'; return; fi
   ok=$(yn "$(json_flat "$j" ok)")
   enabled=$(yn "$(json_get "$j" '.options.auto')")
+  rate_limited=$(val_none "$(json_flat "$j" rateLimited)")
+  recovering=$(val_none "$(json_flat "$j" recovering)")
   mode=$(json_flat "$j" mode)
   active=$(json_flat "$j" active)
   ip=$(json_flat "$j" ip)
@@ -142,7 +145,7 @@ infinite_detail_lines() {
   tor=$(yn "$(json_flat "$j" tor)")
   gate=$(json_flat "$j" gate)
   control=$(json_flat "$j" control)
-  printf 'mode=%s · route=%s · enabled=%s · ok=%s · rotating=%s\n' "${mode:-?}" "$(val_none "$active")" "$enabled" "$ok" "$rotating"
+  printf 'mode=%s · route=%s · auto=%s · ok=%s · rotating=%s · rateLimited=%s · recovering=%s\n' "${mode:-?}" "$(val_none "$active")" "$enabled" "$ok" "$rotating" "$rate_limited" "$recovering"
   printf 'ip=%s · burned=%s\n' "$(val_none "$ip")" "${burned:-?}"
   printf 'engines warp-cli=%s · direct=%s · tor=%s\n' "$warp" "$warp_direct" "$tor"
   printf 'proxy=%s · gate=%s · control=%s\n' "$(val_none "$proxy")" "$(val_none "$gate")" "$(val_none "$control")"
@@ -211,6 +214,9 @@ doctor_collect() {
   local ctl_up gate_up n_pids first
   local log_file log_window cutoff recent last_line last_err last_ts last_msg err_count log_pat
   local ud_inst ud_repo ud_bin_ver ud_binsz=0 ud_binm=0 ud_pkgm=0 ud_gate ud_issue_txt
+  local rate_limited recovering attempt budget msg_text
+  local limit_window limit_cutoff limit_recent limit_count=0 limit_last_ts limit_last_line limit_pat
+  local rl_risk=0 rec_risk=0 pending_risk=0
   local -a sidecar_pids oc_pids ud_issues=()
 
   if svc_active; then
@@ -273,6 +279,29 @@ doctor_collect() {
     fi
   fi
 
+  # pending-limit-log: wider window scan for limit messages that can leave prompts queued
+  log_file="$HOME/.local/share/opencode/log/opencode.log"
+  limit_window="${OC_DOCTOR_LIMIT_WINDOW_MIN:-60}"
+  [[ $limit_window =~ ^[0-9]+$ ]] || limit_window=60
+  limit_pat="Free usage limit reached|You've used today's free messages"
+  limit_count=0
+  limit_last_ts=''
+  if [[ -r $log_file ]]; then
+    limit_cutoff=$(date -u -d "${limit_window} minutes ago" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
+    if [[ -n $limit_cutoff ]]; then
+      limit_recent=$(tail -n 4000 "$log_file" 2>/dev/null | awk -v cutoff="$limit_cutoff" '
+        { p = index($0, "timestamp="); if (p > 0) { ts = substr($0, p + 10, 19); if (ts >= cutoff) print } }
+      ' | grep -aE "$limit_pat" | tail -n 20)
+    else
+      limit_recent=$(tail -n 400 "$log_file" 2>/dev/null | grep -aE "$limit_pat" | tail -n 20)
+    fi
+    if [[ -n $limit_recent ]]; then
+      limit_count=$(printf '%s\n' "$limit_recent" | wc -l | tr -d ' ')
+      limit_last_line=$(printf '%s\n' "$limit_recent" | tail -n1)
+      limit_last_ts=$(sed -n 's/.*timestamp=\([^ ]*\).*/\1/p' <<<"$limit_last_line" | head -n1)
+    fi
+  fi
+
   j=$(sidecar_json)
   if [[ -n $j && $j == \{* ]]; then
     DOC_SIDECAR_JSON=$j
@@ -287,6 +316,11 @@ doctor_collect() {
     warp=$(json_flat "$j" warp)
     warp_direct=$(json_flat "$j" warp_direct)
     tor=$(json_flat "$j" tor)
+    rate_limited=$(json_flat "$j" rateLimited)
+    recovering=$(json_flat "$j" recovering)
+    attempt=$(json_flat "$j" attempt)
+    budget=$(json_flat "$j" budget)
+    msg_text=$(json_flat "$j" message)
     if [[ $ok == true ]]; then
       doc_add ok sidecar-api "ok=true · enabled=$(yn "$enabled") · mode=${mode:-?} · active=$(val_none "$active") · burned=${burned:-?}" ""
     else
@@ -294,6 +328,7 @@ doctor_collect() {
     fi
   else
     mode=''; active=''; ip=''; enabled=''; stopped=''; ok=''; burned=''; rotating=''; warp=''; warp_direct=''; tor=''
+    rate_limited=''; recovering=''; attempt=''; budget=''; msg_text=''
     doc_add crit sidecar-api "no JSON from ${CONTROL_BASE}/status" "start sidecar: oc on infinite (confirm ${CONTROL_PORT} is free first; token: ${TOKEN_FILE})"
   fi
 
@@ -349,6 +384,53 @@ doctor_collect() {
     if [[ $stopped == true ]]; then
       doc_add warn infinite-stopped "stopped=true (stop-forever latch)" "recovery is gated: oc repair lane clears the stop, or resume in the plugin panel"
     fi
+
+    rl_risk=0
+    [[ $rate_limited == true || $msg_text == *429* ]] && rl_risk=1
+    rec_risk=0
+    if [[ $recovering == true ]]; then
+      rec_risk=1
+    elif [[ $attempt =~ ^[0-9]+$ && $attempt -gt 0 ]] || [[ $budget =~ ^[0-9]+$ && $budget -gt 0 ]]; then
+      rec_risk=1
+    fi
+    pending_risk=0
+    (( limit_count > 0 )) && pending_risk=1
+
+    if [[ $enabled == false ]]; then
+      doc_add info auto-recovery "options.auto=false (auto-recovery off — auto-resume tertahan)" "enable via panel Resume auto or POST /options {\"auto\":true} when safe"
+    elif [[ $enabled == true ]]; then
+      if (( rl_risk || rec_risk || pending_risk )); then
+        doc_add warn auto-recovery "options.auto=true · risk: rateLimited=$(val_none "$rate_limited") recovering=$(val_none "$recovering") pending-limit=${limit_count} (${limit_window}m)" "Esc 2x; jangan kirim prompt; tunggu rotating=false + rateLimited hilang; atau menu Pause auto (POST /options {\"auto\":false})"
+      else
+        doc_add ok auto-recovery "options.auto=true · tidak ada limit/429 terbaru (${limit_window}m)" ""
+      fi
+    else
+      doc_add info auto-recovery "options.auto=$(val_none "$enabled")" ""
+    fi
+
+    if (( rl_risk )); then
+      doc_add warn rate-limited "rateLimited=$(val_none "$rate_limited") · message=${msg_text:-none}" "jangan kirim prompt; tunggu cooldown habis; cek rotating=false dan rateLimited hilang"
+    else
+      doc_add ok rate-limited "rateLimited=$(val_none "$rate_limited") · message=${msg_text:-none}" ""
+    fi
+
+    if (( rec_risk )); then
+      doc_add warn recovering "recovering=$(val_none "$recovering") · attempt=$(val_none "$attempt") · budget=$(val_none "$budget")" "jangan kirim prompt; Esc 2x; tunggu auto-recovery selesai; Pause auto bila perlu"
+    else
+      doc_add ok recovering "recovering=$(val_none "$recovering") · attempt=$(val_none "$attempt") · budget=$(val_none "$budget")" ""
+    fi
+  else
+    doc_add info auto-recovery "sidecar status unavailable" ""
+    doc_add info rate-limited "sidecar status unavailable" ""
+    doc_add info recovering "sidecar status unavailable" ""
+  fi
+
+  if [[ ! -r $log_file ]]; then
+    doc_add info pending-limit-log "log not readable: $log_file" ""
+  elif (( limit_count > 0 )); then
+    doc_add warn pending-limit-log "${limit_count} limit event(s) in last ${limit_window}m · last=${limit_last_ts:-?} · ada limit terbaru; kemungkinan prompt tertunda bisa dieksekusi otomatis" "Esc 2x; jangan kirim prompt; tunggu rotating=false + rateLimited hilang; atau menu Pause auto"
+  else
+    doc_add ok pending-limit-log "no Free usage limit / today's free messages in last ${limit_window}m" ""
   fi
 
   if [[ -n $j ]]; then
@@ -752,6 +834,38 @@ repair_lane() {
   return 1
 }
 
+set_auto() { # set_auto <true|false> — flip options.auto via control API, keep every other option
+  local want=$1 j payload resp auto_now
+  [[ $want == true || $want == false ]] || { err "set_auto: want true|false"; return 2; }
+  if [[ ! -r $TOKEN_FILE || -z $(control_token) ]]; then
+    err "control token missing/invalid: ${TOKEN_FILE} — nothing changed"
+    return 1
+  fi
+  j=$(sidecar_json)
+  [[ -n $j && $j == \{* ]] || { err "sidecar control API is down or rejected the token (${CONTROL_BASE}/status) — nothing changed"; return 1; }
+  payload=$(jq -c --argjson a "$want" '(.options // {}) + {auto: $a}' <<<"$j" 2>/dev/null)
+  [[ -n $payload ]] || { err "cannot build /options payload from status JSON — nothing changed"; return 1; }
+  resp=$(ctl_curl --max-time 5 -X POST -H 'Content-Type: application/json' -d "$payload" "${CONTROL_BASE}/options" 2>&1) || {
+    case $resp in
+      *401*|*Unauthorized*|*"Invalid token"*) err "POST /options auth failed — check token in ${TOKEN_FILE}" ;;
+      *) err "POST /options failed: ${resp:-no response}" ;;
+    esac
+    return 1
+  }
+  j=$(sidecar_json)
+  auto_now=$(json_get "$j" '.options.auto')
+  if [[ $auto_now != "$want" ]]; then
+    err "options.auto is '${auto_now:-?}' after POST (wanted ${want})"
+    return 1
+  fi
+  if [[ $auto_now == false ]]; then
+    printf '[ OK ] options.auto=false — auto-recovery paused; pending prompts will not auto-resume\n'
+  else
+    printf '[ OK ] options.auto=true — auto-recovery resumed; recovery/rotate may run again\n'
+  fi
+  return 0
+}
+
 repair_warp_conn() {
   command -v warp-cli >/dev/null 2>&1 || { err "warp-cli not found in PATH"; return 1; }
   if ! svc_active; then
@@ -1134,6 +1248,8 @@ menu_plain() {
     printf '  8) repair session\n'
     printf '  9) check update (read-only)\n'
     printf ' 10) update (fetch+merge+sync+build+install+restart+doctor)\n'
+    printf ' 11) pause auto (POST /options auto=false)\n'
+    printf ' 12) resume auto (POST /options auto=true)\n'
     printf '  0) quit\n'
     read -rp 'choice: ' choice || { printf '\n'; return 0; }
     case $choice in
@@ -1148,6 +1264,8 @@ menu_plain() {
       8) read -rp 'stop opencode serve --service? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_session ;;
       9) cmd_check_update ;;
       10) read -rp 'run full oc update (restarts opencode+sidecar)? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && cmd_update ;;
+      11) read -rp 'pause auto-recovery (options.auto=false)? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && set_auto false ;;
+      12) read -rp 'resume auto-recovery (options.auto=true)? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && set_auto true ;;
       *) printf 'invalid choice\n' ;;
     esac
   done
@@ -1228,7 +1346,7 @@ LAST_COLOR=''
 CONFIRM_QUIT=0
 TUI_VIEW='main'
 MENU_SEL=0
-MENU_COUNT=11
+MENU_COUNT=13
 PENDING_ACTION=''
 PENDING_LABEL=''
 DOC_SEL=0
@@ -1333,6 +1451,9 @@ doc_check_menu() { # check id, sev, evidence -> menu row index that fixes it (or
         printf 5
       fi
       ;;
+    auto-recovery)
+      [[ $sev == warn ]] && printf 10
+      ;;
   esac
   return 0
 }
@@ -1360,6 +1481,15 @@ doc_check_suggest() { # check id, sev, evidence -> detail-pane suggestion line
       ;;
     update-drift)
       [[ $sev == warn ]] && printf 'run outside TUI: oc check-update → oc update'
+      ;;
+    rate-limited)
+      [[ $sev == warn ]] && printf 'jangan kirim prompt; tunggu cooldown habis; cek rotating=false dan rateLimited hilang'
+      ;;
+    recovering)
+      [[ $sev == warn ]] && printf 'retry/auto-resume berjalan — Esc 2x; jangan kirim prompt; tunggu selesai atau Pause auto'
+      ;;
+    pending-limit-log)
+      [[ $sev == warn ]] && printf 'ada limit terbaru; kemungkinan prompt tertunda bisa dieksekusi otomatis — Esc 2x; Pause auto'
       ;;
   esac
   return 0
@@ -1392,6 +1522,10 @@ doc_recommend() { # sets DOC_REC_SEV/MENU/LABEL/REASON from current DOC_* arrays
           rotation)     DOC_REC_REASON="$ev — wait for rotating=false; do not Rotate IP" ;;
           opencode-log) DOC_REC_REASON="recent log errors — Esc 2x if retry loop active; check lane/limit" ;;
           update-drift) DOC_REC_REASON="$ev — run outside TUI: oc update" ;;
+          auto-recovery) DOC_REC_REASON="$ev — Esc 2x; jangan kirim prompt; tunggu rotating=false + rateLimited hilang; atau menu Pause auto" ;;
+          rate-limited) DOC_REC_REASON="$ev — jangan kirim prompt; tunggu cooldown habis; cek rotating=false dan rateLimited hilang" ;;
+          recovering) DOC_REC_REASON="$ev — Esc 2x; jangan kirim prompt; tunggu auto-recovery selesai atau Pause auto" ;;
+          pending-limit-log) DOC_REC_REASON="$ev — Esc 2x; jangan kirim prompt; atau menu Pause auto" ;;
           *)            DOC_REC_REASON="$id: $ev" ;;
         esac
         return 0
@@ -1413,7 +1547,9 @@ menu_label() {
     7) printf 'Session' ;;
     8) printf 'Check update' ;;
     9) printf 'Update' ;;
-    10) printf 'Quit' ;;
+    10) printf 'Pause auto' ;;
+    11) printf 'Resume auto' ;;
+    12) printf 'Quit' ;;
   esac
 }
 
@@ -1429,13 +1565,15 @@ menu_note() {
     7) printf 'stop opencode serve --service · unstick UI' ;;
     8) printf 'read-only drift check · plugin/oc/sidecar/upstream' ;;
     9) printf 'fetch+merge+sync+build+install · restart stack' ;;
-    10) printf 'exit the panel' ;;
+    10) printf 'options.auto=false · stop auto-resume/rotate' ;;
+    11) printf 'options.auto=true · allow auto-recovery again' ;;
+    12) printf 'exit the panel' ;;
   esac
 }
 
 menu_needs_confirm() {
   case $1 in
-    lane|warp_conn|warp_reg|sidecar|rotate|session|update) return 0 ;;
+    lane|warp_conn|warp_reg|sidecar|rotate|session|update|pause_auto|resume_auto) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1452,7 +1590,9 @@ menu_action() {
     7) printf 'session' ;;
     8) printf 'check_update' ;;
     9) printf 'update' ;;
-    10) printf 'quit' ;;
+    10) printf 'pause_auto' ;;
+    11) printf 'resume_auto' ;;
+    12) printf 'quit' ;;
   esac
 }
 
@@ -1494,6 +1634,14 @@ tui_run() {
       cmd_update; rc=$?
       if [[ $rc -eq 0 ]]; then msg="updated · doctor clean"; else msg="update ended with issues (rc=$rc)"; fi
       ;;
+    pause_auto)
+      set_auto false; rc=$?
+      if [[ $rc -eq 0 ]]; then msg="auto paused · options.auto=false"; else msg="pause auto failed (rc=$rc)"; fi
+      ;;
+    resume_auto)
+      set_auto true; rc=$?
+      if [[ $rc -eq 0 ]]; then msg="auto resumed · options.auto=true"; else msg="resume auto failed (rc=$rc)"; fi
+      ;;
   esac
   printf '\e[?25l'
   if [[ $rc -eq 0 ]]; then
@@ -1518,7 +1666,7 @@ tui_draw_main() {
   first_max=$((cols - 22)); (( first_max < 20 )) && first_max=20
   note_max=$((cols - 22)); (( note_max < 20 )) && note_max=20
   local FRAME=$'\e[H'
-  if (( rows >= 36 )); then
+  if (( rows >= 38 )); then
     FRAME+=$BANNER_COLORED
   else
     FRAME+="$(printf '  %s%sOC · OPENCODE INFINITE%s' "$C_C" "$C_B" "$C_R")"$'\e[K\n'
@@ -1836,10 +1984,11 @@ oc — control panel for the OpenCode infinite stack (warp-svc · warp · infini
 usage:
   oc                     arrow panel: ↑/↓ select, Enter run, q quit (confirm), Ctrl+C quit
                          menu: ON/OFF all · Doctor · Lane WARP · WARP conn · WARP reg ·
-                               Sidecar · Rotate IP · Session · Check update · Update · Quit
+                               Sidecar · Rotate IP · Session · Check update · Update ·
+                               Pause auto · Resume auto · Quit
                          doctor: ↑/↓ check · Enter refresh · r pick recommended option · Esc/q back
   oc status              ON/OFF card with full details
-  oc doctor [--json]     read-only troubleshooting check (WARP live trace · sidecar · burn · log · update-drift)
+  oc doctor [--json]     read-only troubleshooting check (WARP live trace · sidecar · burn · log · update-drift · auto-resume)
   oc check-update        read-only drift check (exit 0 up to date · 2 update available · 1 error)
   oc update [--force] [--plugin-only | --oc-only]
                          fetch+merge origin/main, sync plugin, npm/cargo build,
