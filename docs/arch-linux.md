@@ -200,7 +200,8 @@ Components are `warp-svc`, `warp`, and `infinite`.
 
 Panel keys: `↑/↓` or `j/k` select, `Enter` run, `q` quit with confirmation, `y` confirm an action,
 `r` jump to the recommended doctor fix, `Esc` back from doctor, `Ctrl+C` quit immediately. Without
-a TTY the numeric fallback menu is used.
+a TTY the numeric fallback menu is used. The panel menu also exposes `Check update` (read-only,
+same as `oc check-update`) and `Update` (full `oc update`, asks for confirmation).
 
 Environment overrides:
 

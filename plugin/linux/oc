@@ -1132,6 +1132,8 @@ menu_plain() {
     printf '  6) repair sidecar\n'
     printf '  7) rotate IP (guarded)\n'
     printf '  8) repair session\n'
+    printf '  9) check update (read-only)\n'
+    printf ' 10) update (fetch+merge+sync+build+install+restart+doctor)\n'
     printf '  0) quit\n'
     read -rp 'choice: ' choice || { printf '\n'; return 0; }
     case $choice in
@@ -1144,6 +1146,8 @@ menu_plain() {
       6) read -rp 'restart sidecar? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_sidecar ;;
       7) read -rp 'rotate IP now? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_rotate ;;
       8) read -rp 'stop opencode serve --service? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && repair_session ;;
+      9) cmd_check_update ;;
+      10) read -rp 'run full oc update (restarts opencode+sidecar)? [y/N] ' ans; [[ $ans == y || $ans == Y ]] && cmd_update ;;
       *) printf 'invalid choice\n' ;;
     esac
   done
@@ -1224,7 +1228,7 @@ LAST_COLOR=''
 CONFIRM_QUIT=0
 TUI_VIEW='main'
 MENU_SEL=0
-MENU_COUNT=9
+MENU_COUNT=11
 PENDING_ACTION=''
 PENDING_LABEL=''
 DOC_SEL=0
@@ -1407,7 +1411,9 @@ menu_label() {
     5) printf 'Sidecar' ;;
     6) printf 'Rotate IP' ;;
     7) printf 'Session' ;;
-    8) printf 'Quit' ;;
+    8) printf 'Check update' ;;
+    9) printf 'Update' ;;
+    10) printf 'Quit' ;;
   esac
 }
 
@@ -1421,13 +1427,15 @@ menu_note() {
     5) printf 'restart sidecar · fix stuck/duplicate :18130' ;;
     6) printf 'guarded 1x rotate · only when rotating=no' ;;
     7) printf 'stop opencode serve --service · unstick UI' ;;
-    8) printf 'exit the panel' ;;
+    8) printf 'read-only drift check · plugin/oc/sidecar/upstream' ;;
+    9) printf 'fetch+merge+sync+build+install · restart stack' ;;
+    10) printf 'exit the panel' ;;
   esac
 }
 
 menu_needs_confirm() {
   case $1 in
-    lane|warp_conn|warp_reg|sidecar|rotate|session) return 0 ;;
+    lane|warp_conn|warp_reg|sidecar|rotate|session|update) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1442,7 +1450,9 @@ menu_action() {
     5) printf 'sidecar' ;;
     6) printf 'rotate' ;;
     7) printf 'session' ;;
-    8) printf 'quit' ;;
+    8) printf 'check_update' ;;
+    9) printf 'update' ;;
+    10) printf 'quit' ;;
   esac
 }
 
@@ -1472,6 +1482,18 @@ tui_run() {
     sidecar)   repair_sidecar; rc=$? ;;
     rotate)    repair_rotate; rc=$? ;;
     session)   repair_session; rc=$? ;;
+    check_update)
+      cmd_check_update; rc=$?
+      case $rc in
+        0) msg="up to date" ;;
+        2) msg="update available — run Update (needs confirm)" ;;
+        *) msg="check-update error (rc=$rc)" ;;
+      esac
+      ;;
+    update)
+      cmd_update; rc=$?
+      if [[ $rc -eq 0 ]]; then msg="updated · doctor clean"; else msg="update ended with issues (rc=$rc)"; fi
+      ;;
   esac
   printf '\e[?25l'
   if [[ $rc -eq 0 ]]; then
@@ -1496,7 +1518,7 @@ tui_draw_main() {
   first_max=$((cols - 22)); (( first_max < 20 )) && first_max=20
   note_max=$((cols - 22)); (( note_max < 20 )) && note_max=20
   local FRAME=$'\e[H'
-  if (( rows >= 34 )); then
+  if (( rows >= 36 )); then
     FRAME+=$BANNER_COLORED
   else
     FRAME+="$(printf '  %s%sOC · OPENCODE INFINITE%s' "$C_C" "$C_B" "$C_R")"$'\e[K\n'
@@ -1814,7 +1836,7 @@ oc — control panel for the OpenCode infinite stack (warp-svc · warp · infini
 usage:
   oc                     arrow panel: ↑/↓ select, Enter run, q quit (confirm), Ctrl+C quit
                          menu: ON/OFF all · Doctor · Lane WARP · WARP conn · WARP reg ·
-                               Sidecar · Rotate IP · Session · Quit
+                               Sidecar · Rotate IP · Session · Check update · Update · Quit
                          doctor: ↑/↓ check · Enter refresh · r pick recommended option · Esc/q back
   oc status              ON/OFF card with full details
   oc doctor [--json]     read-only troubleshooting check (WARP live trace · sidecar · burn · log · update-drift)

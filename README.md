@@ -34,6 +34,8 @@ This repository ships:
 |     Sidecar             respawn :18130/:18120                          |
 |     Rotate IP           guarded rotation                               |
 |     Session             stop opencode serve --service                  |
+|     Check update        read-only plugin/oc/sidecar/upstream drift     |
+|     Update              sync+build+install · restart stack             |
 |     Quit                                                               |
 +------------------------------------------------------------------------+
 ```
