@@ -397,25 +397,25 @@ doctor_collect() {
     (( limit_count > 0 )) && pending_risk=1
 
     if [[ $enabled == false ]]; then
-      doc_add info auto-recovery "options.auto=false (auto-recovery off — auto-resume tertahan)" "enable via panel Resume auto or POST /options {\"auto\":true} when safe"
+      doc_add info auto-recovery "options.auto=false (auto-recovery off — auto-resume paused)" "enable via panel Resume auto or POST /options {\"auto\":true} when safe"
     elif [[ $enabled == true ]]; then
       if (( rl_risk || rec_risk || pending_risk )); then
-        doc_add warn auto-recovery "options.auto=true · risk: rateLimited=$(val_none "$rate_limited") recovering=$(val_none "$recovering") pending-limit=${limit_count} (${limit_window}m)" "Esc 2x; jangan kirim prompt; tunggu rotating=false + rateLimited hilang; atau menu Pause auto (POST /options {\"auto\":false})"
+        doc_add warn auto-recovery "options.auto=true · risk: rateLimited=$(val_none "$rate_limited") recovering=$(val_none "$recovering") pending-limit=${limit_count} (${limit_window}m)" "Esc 2x; do not send a prompt; wait for rotating=false + rateLimited to clear; or use menu Pause auto (POST /options {\"auto\":false})"
       else
-        doc_add ok auto-recovery "options.auto=true · tidak ada limit/429 terbaru (${limit_window}m)" ""
+        doc_add ok auto-recovery "options.auto=true · no recent limit/429 in the last ${limit_window}m" ""
       fi
     else
       doc_add info auto-recovery "options.auto=$(val_none "$enabled")" ""
     fi
 
     if (( rl_risk )); then
-      doc_add warn rate-limited "rateLimited=$(val_none "$rate_limited") · message=${msg_text:-none}" "jangan kirim prompt; tunggu cooldown habis; cek rotating=false dan rateLimited hilang"
+      doc_add warn rate-limited "rateLimited=$(val_none "$rate_limited") · message=${msg_text:-none}" "do not send a prompt; wait for the cooldown to finish; confirm rotating=false and rateLimited cleared"
     else
       doc_add ok rate-limited "rateLimited=$(val_none "$rate_limited") · message=${msg_text:-none}" ""
     fi
 
     if (( rec_risk )); then
-      doc_add warn recovering "recovering=$(val_none "$recovering") · attempt=$(val_none "$attempt") · budget=$(val_none "$budget")" "jangan kirim prompt; Esc 2x; tunggu auto-recovery selesai; Pause auto bila perlu"
+      doc_add warn recovering "recovering=$(val_none "$recovering") · attempt=$(val_none "$attempt") · budget=$(val_none "$budget")" "do not send a prompt; Esc 2x; wait for auto-recovery to finish; Pause auto if needed"
     else
       doc_add ok recovering "recovering=$(val_none "$recovering") · attempt=$(val_none "$attempt") · budget=$(val_none "$budget")" ""
     fi
@@ -428,7 +428,7 @@ doctor_collect() {
   if [[ ! -r $log_file ]]; then
     doc_add info pending-limit-log "log not readable: $log_file" ""
   elif (( limit_count > 0 )); then
-    doc_add warn pending-limit-log "${limit_count} limit event(s) in last ${limit_window}m · last=${limit_last_ts:-?} · ada limit terbaru; kemungkinan prompt tertunda bisa dieksekusi otomatis" "Esc 2x; jangan kirim prompt; tunggu rotating=false + rateLimited hilang; atau menu Pause auto"
+    doc_add warn pending-limit-log "${limit_count} limit event(s) in last ${limit_window}m · last=${limit_last_ts:-?} · recent limit found; queued prompts may auto-execute" "Esc 2x; do not send a prompt; wait for rotating=false + rateLimited to clear; or use menu Pause auto"
   else
     doc_add ok pending-limit-log "no Free usage limit / today's free messages in last ${limit_window}m" ""
   fi
@@ -1483,13 +1483,13 @@ doc_check_suggest() { # check id, sev, evidence -> detail-pane suggestion line
       [[ $sev == warn ]] && printf 'run outside TUI: oc check-update → oc update'
       ;;
     rate-limited)
-      [[ $sev == warn ]] && printf 'jangan kirim prompt; tunggu cooldown habis; cek rotating=false dan rateLimited hilang'
+      [[ $sev == warn ]] && printf 'do not send a prompt; wait for the cooldown to finish; confirm rotating=false and rateLimited cleared'
       ;;
     recovering)
-      [[ $sev == warn ]] && printf 'retry/auto-resume berjalan — Esc 2x; jangan kirim prompt; tunggu selesai atau Pause auto'
+      [[ $sev == warn ]] && printf 'retry/auto-resume running — Esc 2x; do not send a prompt; wait for it to finish or Pause auto'
       ;;
     pending-limit-log)
-      [[ $sev == warn ]] && printf 'ada limit terbaru; kemungkinan prompt tertunda bisa dieksekusi otomatis — Esc 2x; Pause auto'
+      [[ $sev == warn ]] && printf 'recent limit found; queued prompts may auto-execute — Esc 2x; Pause auto'
       ;;
   esac
   return 0
@@ -1522,10 +1522,10 @@ doc_recommend() { # sets DOC_REC_SEV/MENU/LABEL/REASON from current DOC_* arrays
           rotation)     DOC_REC_REASON="$ev — wait for rotating=false; do not Rotate IP" ;;
           opencode-log) DOC_REC_REASON="recent log errors — Esc 2x if retry loop active; check lane/limit" ;;
           update-drift) DOC_REC_REASON="$ev — run outside TUI: oc update" ;;
-          auto-recovery) DOC_REC_REASON="$ev — Esc 2x; jangan kirim prompt; tunggu rotating=false + rateLimited hilang; atau menu Pause auto" ;;
-          rate-limited) DOC_REC_REASON="$ev — jangan kirim prompt; tunggu cooldown habis; cek rotating=false dan rateLimited hilang" ;;
-          recovering) DOC_REC_REASON="$ev — Esc 2x; jangan kirim prompt; tunggu auto-recovery selesai atau Pause auto" ;;
-          pending-limit-log) DOC_REC_REASON="$ev — Esc 2x; jangan kirim prompt; atau menu Pause auto" ;;
+          auto-recovery) DOC_REC_REASON="$ev — Esc 2x; do not send a prompt; wait for rotating=false + rateLimited to clear; or use menu Pause auto" ;;
+          rate-limited) DOC_REC_REASON="$ev — do not send a prompt; wait for the cooldown to finish; confirm rotating=false and rateLimited cleared" ;;
+          recovering) DOC_REC_REASON="$ev — Esc 2x; do not send a prompt; wait for auto-recovery to finish or Pause auto" ;;
+          pending-limit-log) DOC_REC_REASON="$ev — Esc 2x; do not send a prompt; or use menu Pause auto" ;;
           *)            DOC_REC_REASON="$id: $ev" ;;
         esac
         return 0
